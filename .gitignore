@@ -1,0 +1,28 @@
+# Compilación de Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Repositorios, cachés y configuración locales de keepsake (nunca datos reales en git)
+/.keepsake/
+*.keepsake-tmp
+config.local.toml
+*.key
+
+# Configuración de editor / SO
+.vscode/
+.idea/
+.DS_Store
+
+# Variables de entorno y secretos
+.env
+.env.*
+!.env.example
+
+# Archivos de contexto para el asistente de IA (nunca se suben al repo)
+AGENTS.md
+CLAUDE.md
+START_HERE.md
+
+# Notas internas de handoff (nunca en git)
+PROGRESS.md
