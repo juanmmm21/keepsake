@@ -12,6 +12,8 @@ pub mod id;
 pub mod index;
 pub mod keyfile;
 pub mod pack;
+pub mod snapshot;
+pub mod tree;
 
 pub use blob::{BlobType, EncodedBlob, decode_blob, encode_blob};
 pub use chunker::ChunkerParams;
@@ -23,3 +25,5 @@ pub use id::ObjectId;
 pub use index::{BlobLocation, Index, IndexFile, IndexedPack};
 pub use keyfile::{KdfParams, KeyFile, Passphrase};
 pub use pack::{FinishedPack, PackEntry, PackWriter};
+pub use snapshot::Snapshot;
+pub use tree::{Node, NodeKind, Timestamp, Tree};
