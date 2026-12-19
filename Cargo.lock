@@ -529,6 +529,7 @@ name = "ks-repo"
 version = "0.1.0"
 dependencies = [
  "ks-core",
+ "tempfile",
  "thiserror",
 ]
 
