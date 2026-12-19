@@ -11,8 +11,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-use ks_core::{BlobType, Node, NodeKind, ObjectId, Snapshot, Timestamp, Tree};
+use ks_core::{
+    BlobType, FileStamp, FilesCache, Node, NodeKind, ObjectId, Snapshot, Timestamp, Tree,
+};
 
+use crate::cache::source_id;
 use crate::error::{RepoError, RepoResult};
 use crate::repository::{Repository, WriteStats};
 
@@ -27,9 +30,13 @@ pub struct BackupOptions {
 pub struct BackupSummary {
     pub snapshot: Option<ObjectId>,
     pub files: u64,
+    /// Ficheros que no se leyeron porque la caché dice que no han cambiado.
+    pub unchanged_files: u64,
     pub dirs: u64,
     pub symlinks: u64,
     pub bytes_read: u64,
+    /// Bytes de los ficheros sin cambios, que no hizo falta leer.
+    pub bytes_unchanged: u64,
     pub written: WriteStats,
     /// Lo que no se pudo copiar (sin permiso, fichero especial): la copia sigue sin ello.
     pub warnings: Vec<String>,
@@ -99,9 +106,31 @@ fn node_metadata(name: Vec<u8>, kind: NodeKind, metadata: &Metadata) -> Node {
     }
 }
 
+fn timestamp(sec: i64, nsec: i64) -> Timestamp {
+    Timestamp {
+        sec,
+        nsec: u32::try_from(nsec).unwrap_or(0),
+    }
+}
+
+fn file_stamp(metadata: &Metadata) -> FileStamp {
+    FileStamp {
+        size: metadata.len(),
+        mtime: timestamp(metadata.mtime(), metadata.mtime_nsec()),
+        ctime: timestamp(metadata.ctime(), metadata.ctime_nsec()),
+        inode: metadata.ino(),
+        device: metadata.dev(),
+    }
+}
+
 struct Archiver<'a> {
     repo: &'a mut Repository,
     summary: BackupSummary,
+    parent: Option<FilesCache>,
+    files: FilesCache,
+    /// Segundo en que empezó la copia: un fichero tocado desde entonces podría cambiar otra vez
+    /// en ese mismo segundo sin que se note en su sello, así que no se apunta en la caché.
+    started: i64,
 }
 
 pub fn backup(
@@ -110,10 +139,15 @@ pub fn backup(
     options: BackupOptions,
 ) -> RepoResult<BackupSummary> {
     let (selection, absolute_paths) = build_selection(paths)?;
+    let source = source_id(&options.hostname, &absolute_paths);
+    let parent = repo.load_files_cache(&source)?;
     let before = repo.stats();
     let mut archiver = Archiver {
         repo,
         summary: BackupSummary::default(),
+        parent,
+        files: FilesCache::new(),
+        started: options.time.sec,
     };
     let root = Path::new("/");
     let tree = if selection.selected {
@@ -129,6 +163,9 @@ pub fn backup(
         tree,
     );
     let id = archiver.repo.save_snapshot(&snapshot)?;
+    archiver
+        .repo
+        .save_files_cache(&source, &id, &archiver.files);
     let after = archiver.repo.stats();
     let mut summary = archiver.summary;
     summary.snapshot = Some(id);
@@ -232,7 +269,7 @@ impl Archiver<'_> {
                 }
             }
         } else if file_type.is_file() {
-            match self.file(path)? {
+            match self.file(path, &metadata)? {
                 Some(kind) => kind,
                 None => return Ok(None),
             }
@@ -246,7 +283,19 @@ impl Archiver<'_> {
         Ok(Some(node_metadata(name, kind, &metadata)))
     }
 
-    fn file(&mut self, path: &Path) -> RepoResult<Option<NodeKind>> {
+    fn file(&mut self, path: &Path, metadata: &Metadata) -> RepoResult<Option<NodeKind>> {
+        let stamp = file_stamp(metadata);
+        let path_bytes = path.as_os_str().as_bytes();
+        if let Some(content) = self.unchanged(path_bytes, &stamp) {
+            self.summary.files += 1;
+            self.summary.unchanged_files += 1;
+            self.summary.bytes_unchanged += stamp.size;
+            self.remember(path_bytes, stamp, &content);
+            return Ok(Some(NodeKind::File {
+                size: stamp.size,
+                content,
+            }));
+        }
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) => {
@@ -276,6 +325,26 @@ impl Archiver<'_> {
         }
         self.summary.files += 1;
         self.summary.bytes_read += size;
+        // Si el tamaño leído no es el del sello, el fichero cambió mientras se leía.
+        if size == stamp.size {
+            self.remember(path_bytes, stamp, &content);
+        }
         Ok(Some(NodeKind::File { size, content }))
+    }
+
+    /// Trozos de la copia anterior si el fichero no ha cambiado y todos siguen en el índice.
+    fn unchanged(&self, path: &[u8], stamp: &FileStamp) -> Option<Vec<ObjectId>> {
+        let content = self.parent.as_ref()?.lookup(path, stamp)?;
+        let index = self.repo.index();
+        content
+            .iter()
+            .all(|id| index.contains(BlobType::Data, id))
+            .then(|| content.to_vec())
+    }
+
+    fn remember(&mut self, path: &[u8], stamp: FileStamp, content: &[ObjectId]) {
+        if stamp.mtime.sec < self.started && stamp.ctime.sec < self.started {
+            self.files.insert(path.to_vec(), stamp, content.to_vec());
+        }
     }
 }
