@@ -2,12 +2,18 @@
 //! índices, árboles e instantáneas. Todo es síncrono y puro: la E/S con el almacén vive en
 //! `ks-repo`.
 
+pub mod blob;
+pub mod chunker;
+pub mod config;
 pub mod crypto;
 pub mod encoding;
 pub mod error;
 pub mod id;
 pub mod keyfile;
 
+pub use blob::{BlobType, EncodedBlob, decode_blob, encode_blob};
+pub use chunker::ChunkerParams;
+pub use config::RepoConfig;
 pub use crypto::MasterKey;
 pub use encoding::StoredObject;
 pub use error::{Error, Result};

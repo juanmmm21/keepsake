@@ -14,11 +14,16 @@ blake3.workspace = true
 chacha20poly1305.workspace = true
 argon2.workspace = true
 ciborium.workspace = true
+fastcdc.workspace = true
+zstd.workspace = true
 zeroize.workspace = true
 getrandom.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

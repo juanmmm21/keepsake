@@ -21,6 +21,12 @@ pub enum Error {
     #[error("could not encode {object}: {reason}")]
     Encode { object: String, reason: String },
 
+    #[error("could not read {object}: {source}")]
+    Read {
+        object: String,
+        source: std::io::Error,
+    },
+
     #[error("the passphrase does not open {object}")]
     WrongPassphrase { object: String },
 
