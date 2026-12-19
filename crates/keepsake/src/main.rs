@@ -23,6 +23,17 @@ struct Cli {
     #[arg(long, env = "KEEPSAKE_PASSWORD_FILE", global = true)]
     password_file: Option<PathBuf>,
 
+    /// Folder for the local cache (indexes and what each file looked like in the last backup).
+    /// Defaults to $XDG_CACHE_HOME/keepsake or ~/.cache/keepsake (~/Library/Caches/keepsake on
+    /// macOS).
+    #[arg(long, env = "KEEPSAKE_CACHE_DIR", global = true)]
+    cache_dir: Option<PathBuf>,
+
+    /// Work without the local cache: every index is downloaded and every file is read.
+    /// Takes precedence over --cache-dir and KEEPSAKE_CACHE_DIR.
+    #[arg(long, global = true)]
+    no_cache: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -99,10 +110,47 @@ fn backend(cli: &Cli) -> Result<Box<LocalBackend>, String> {
         .ok_or_else(|| "no repository given: use --repo or KEEPSAKE_REPOSITORY".to_owned())
 }
 
+fn default_cache_root() -> Option<PathBuf> {
+    let home = || {
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+    };
+    let base = if cfg!(target_os = "macos") {
+        home()?.join("Library/Caches")
+    } else {
+        match std::env::var_os("XDG_CACHE_HOME").filter(|dir| !dir.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => home()?.join(".cache"),
+        }
+    };
+    Some(base.join("keepsake"))
+}
+
+fn cache_root(cli: &Cli) -> Option<PathBuf> {
+    if cli.no_cache {
+        return None;
+    }
+    let root = cli.cache_dir.clone().or_else(default_cache_root);
+    if root.is_none() {
+        eprintln!("note: no HOME to place the cache in, working without it (see --cache-dir)");
+    }
+    root
+}
+
+fn print_cache_warnings(repo: &mut Repository) {
+    for warning in repo.take_cache_warnings() {
+        eprintln!("note: cache: {warning}");
+    }
+}
+
 fn open(cli: &Cli) -> Result<Repository, String> {
     let backend = backend(cli)?;
     let passphrase = passphrase(cli, false)?;
-    Repository::open(backend, &passphrase).map_err(|error| error.to_string())
+    let mut repo = Repository::open_with_cache(backend, &passphrase, cache_root(cli).as_deref())
+        .map_err(|error| error.to_string())?;
+    print_cache_warnings(&mut repo);
+    Ok(repo)
 }
 
 fn run(cli: Cli) -> Result<ExitCode, String> {
@@ -147,15 +195,17 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             };
             let summary =
                 ks_repo::backup(&mut repo, paths, options).map_err(|error| error.to_string())?;
+            print_cache_warnings(&mut repo);
             for warning in &summary.warnings {
                 eprintln!("warning: {warning}");
             }
             let snapshot = summary.snapshot.map(|id| id.to_hex()).unwrap_or_default();
             writeln!(
                 out,
-                "snapshot {} saved: {} files, {} folders, {} links, {} read, {} new ({} stored in {} packs)",
+                "snapshot {} saved: {} files ({} unchanged), {} folders, {} links, {} read, {} new ({} stored in {} packs)",
                 &snapshot[..snapshot.len().min(8)],
                 summary.files,
+                summary.unchanged_files,
                 summary.dirs,
                 summary.symlinks,
                 format::bytes(summary.bytes_read),
