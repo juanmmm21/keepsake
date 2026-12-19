@@ -67,6 +67,33 @@ pub trait Backend: Send + Sync {
     }
 }
 
+/// Varias aperturas del repositorio pueden compartir el mismo almacén.
+impl<B: Backend + ?Sized> Backend for std::sync::Arc<B> {
+    fn location(&self) -> String {
+        (**self).location()
+    }
+
+    fn list(&self, kind: ObjectKind) -> BackendResult<Vec<ObjectRef>> {
+        (**self).list(kind)
+    }
+
+    fn size(&self, object: &ObjectRef) -> BackendResult<u64> {
+        (**self).size(object)
+    }
+
+    fn get(&self, object: &ObjectRef, range: Option<Range<u64>>) -> BackendResult<Vec<u8>> {
+        (**self).get(object, range)
+    }
+
+    fn put(&self, object: &ObjectRef, bytes: &[u8]) -> BackendResult<()> {
+        (**self).put(object, bytes)
+    }
+
+    fn delete(&self, object: &ObjectRef) -> BackendResult<()> {
+        (**self).delete(object)
+    }
+}
+
 pub(crate) fn check_range(object: &ObjectRef, size: u64, range: &Range<u64>) -> BackendResult<()> {
     if range.start <= range.end && range.end <= size {
         Ok(())

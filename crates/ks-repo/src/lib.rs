@@ -1,11 +1,16 @@
-//! Repositorio de keepsake sobre un almacén: dónde vive cada objeto y cómo se leen y escriben.
+//! Repositorio de keepsake sobre un almacén: dónde vive cada objeto, cómo se leen y escriben, y
+//! la copia y restauración de carpetas.
 
 pub mod backend;
+pub mod error;
 pub mod layout;
 pub mod local;
 pub mod memory;
+pub mod repository;
 
 pub use backend::{Backend, BackendError, BackendResult};
+pub use error::{RepoError, RepoResult};
 pub use layout::{LayoutError, ObjectKind, ObjectRef};
 pub use local::LocalBackend;
 pub use memory::MemoryBackend;
+pub use repository::{Repository, WriteStats};

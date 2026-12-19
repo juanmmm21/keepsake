@@ -1,0 +1,68 @@
+use std::path::PathBuf;
+
+use ks_core::{BlobType, ObjectId};
+
+use crate::backend::BackendError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RepoError {
+    #[error(transparent)]
+    Backend(#[from] BackendError),
+
+    #[error(transparent)]
+    Format(#[from] ks_core::Error),
+
+    #[error("{location} already holds a keepsake repository")]
+    AlreadyInitialized { location: String },
+
+    #[error("{location} is not a keepsake repository: it has no config")]
+    NotARepository { location: String },
+
+    #[error("no key file in {location} opens with this passphrase")]
+    WrongPassphrase { location: String },
+
+    #[error("no snapshot matches {query:?}")]
+    SnapshotNotFound { query: String },
+
+    #[error("{query:?} matches several snapshots, give more characters of the id")]
+    AmbiguousSnapshot { query: String },
+
+    #[error("{} blob {id} is not in any index: the repository is missing data", blob_type.as_str())]
+    MissingBlob { blob_type: BlobType, id: ObjectId },
+
+    #[error("{} has {actual} bytes in the repository but its snapshot says {expected}", path.display())]
+    SizeMismatch {
+        path: PathBuf,
+        expected: u64,
+        actual: u64,
+    },
+
+    #[error("cannot back up {}: {reason}", path.display())]
+    InvalidSource { path: PathBuf, reason: String },
+
+    #[error("restore target {} must be a new or empty folder, so nothing is overwritten", path.display())]
+    TargetNotEmpty { path: PathBuf },
+
+    #[error("could not {action} {}: {source}", path.display())]
+    Fs {
+        action: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl RepoError {
+    pub(crate) fn fs(
+        action: &'static str,
+        path: impl Into<PathBuf>,
+        source: std::io::Error,
+    ) -> Self {
+        Self::Fs {
+            action,
+            path: path.into(),
+            source,
+        }
+    }
+}
+
+pub type RepoResult<T> = Result<T, RepoError>;
