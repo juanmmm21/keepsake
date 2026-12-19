@@ -2,13 +2,16 @@
 //! en paquetes en el orden que nunca deja referencias rotas (paquete, índice, instantánea).
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use ks_core::{
-    BlobType, ChunkerParams, Index, IndexFile, IndexedPack, KdfParams, KeyFile, MasterKey,
-    ObjectId, PackWriter, Passphrase, RepoConfig, Snapshot, Tree, decode_blob, encode_blob,
+    BlobType, ChunkerParams, FilesCache, Index, IndexFile, IndexedPack, KdfParams, KeyFile,
+    MasterKey, ObjectId, PackWriter, Passphrase, RepoConfig, Snapshot, Tree, decode_blob,
+    encode_blob,
 };
 
 use crate::backend::{Backend, BackendError};
+use crate::cache::Cache;
 use crate::error::{RepoError, RepoResult};
 use crate::layout::{ObjectKind, ObjectRef};
 
@@ -33,6 +36,9 @@ pub struct Repository {
     /// Paquetes ya subidos que todavía no aparecen en ningún `index/`.
     unindexed: IndexFile,
     stats: WriteStats,
+    cache: Option<Cache>,
+    /// Problemas de la caché local: no cortan nada (se tira del almacén), pero se avisan.
+    cache_warnings: Vec<String>,
 }
 
 impl Repository {
@@ -47,6 +53,8 @@ impl Repository {
             pending: HashSet::new(),
             unindexed: IndexFile::default(),
             stats: WriteStats::default(),
+            cache: None,
+            cache_warnings: Vec::new(),
         }
     }
 
@@ -75,6 +83,16 @@ impl Repository {
     /// Abre el repositorio con la primera clave que abra la frase y descifre `config` (una
     /// clave suelta de un `init` cortado no vale). Carga también los índices.
     pub fn open(backend: Box<dyn Backend>, passphrase: &Passphrase) -> RepoResult<Self> {
+        Self::open_with_cache(backend, passphrase, None)
+    }
+
+    /// Como [`Repository::open`], con la caché local de este repositorio dentro de
+    /// `cache_root`. Si la caché no se puede usar, se avisa y se sigue sin ella.
+    pub fn open_with_cache(
+        backend: Box<dyn Backend>,
+        passphrase: &Passphrase,
+        cache_root: Option<&Path>,
+    ) -> RepoResult<Self> {
         let location = backend.location();
         let config_bytes = match backend.get(&ObjectRef::Config, None) {
             Ok(bytes) => bytes,
@@ -101,18 +119,129 @@ impl Repository {
         }
         let (key, config) = opened.ok_or(RepoError::WrongPassphrase { location })?;
         let mut repository = Self::assemble(backend, key, config);
+        if let Some(root) = cache_root {
+            match Cache::open(root, &repository.config.id) {
+                Ok(cache) => repository.cache = Some(cache),
+                Err(error) => repository
+                    .cache_warnings
+                    .push(format!("working without the local cache: {error}")),
+            }
+        }
         repository.load_index()?;
         Ok(repository)
     }
 
     fn load_index(&mut self) -> RepoResult<()> {
+        let mut listed = HashSet::new();
         for object in self.backend.list(ObjectKind::Index)? {
             let Some(id) = object.id() else { continue };
-            let bytes = self.backend.get(&object, None)?;
-            self.index
-                .insert_file(&IndexFile::open(&self.key, &id, &bytes)?);
+            listed.insert(id);
+            let file = match self.cached_index(&id) {
+                Some(file) => file,
+                None => {
+                    let bytes = self.backend.get(&object, None)?;
+                    let file = IndexFile::open(&self.key, &id, &bytes)?;
+                    self.cache_index(&id, &bytes);
+                    file
+                }
+            };
+            self.index.insert_file(&file);
         }
+        self.drop_stale_cached_indexes(&listed);
         Ok(())
+    }
+
+    /// El índice desde la caché, autenticado igual que si viniera del almacén. Uno dañado se
+    /// avisa y se vuelve a bajar.
+    fn cached_index(&mut self, id: &ObjectId) -> Option<IndexFile> {
+        let cache = self.cache.as_ref()?;
+        let bytes = match cache.read_index(id) {
+            Ok(bytes) => bytes?,
+            Err(error) => {
+                self.cache_warnings.push(error.to_string());
+                return None;
+            }
+        };
+        match IndexFile::open(&self.key, id, &bytes) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                self.cache_warnings.push(format!(
+                    "cached copy discarded, reading it from the repository again: {error}"
+                ));
+                None
+            }
+        }
+    }
+
+    fn cache_index(&mut self, id: &ObjectId, bytes: &[u8]) {
+        if let Some(cache) = &self.cache
+            && let Err(error) = cache.write_index(id, bytes)
+        {
+            self.cache_warnings.push(error.to_string());
+        }
+    }
+
+    /// Los índices que ya no están en el almacén (los quitó un prune) salen de la caché.
+    fn drop_stale_cached_indexes(&mut self, listed: &HashSet<ObjectId>) {
+        let Some(cache) = &self.cache else { return };
+        let result = cache.cached_indexes().and_then(|cached| {
+            cached
+                .iter()
+                .filter(|id| !listed.contains(id))
+                .try_for_each(|id| cache.remove_index(id))
+        });
+        if let Err(error) = result {
+            self.cache_warnings.push(error.to_string());
+        }
+    }
+
+    pub fn cache(&self) -> Option<&Cache> {
+        self.cache.as_ref()
+    }
+
+    /// Avisos de la caché acumulados hasta ahora; quedan vacíos tras leerlos.
+    pub fn take_cache_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.cache_warnings)
+    }
+
+    /// Caché de ficheros de un origen, solo si la instantánea de la que salió sigue en el
+    /// repositorio: así sus trozos están referenciados y el prune no los quita.
+    pub fn load_files_cache(&mut self, source: &ObjectId) -> RepoResult<Option<FilesCache>> {
+        let Some(cache) = &self.cache else {
+            return Ok(None);
+        };
+        let bytes = match cache.read_files(source) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                self.cache_warnings.push(error.to_string());
+                return Ok(None);
+            }
+        };
+        let (snapshot, files) = match FilesCache::open(&self.key, &bytes) {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.cache_warnings.push(format!(
+                    "files cache discarded, every file is read: {error}"
+                ));
+                return Ok(None);
+            }
+        };
+        if !self.backend.exists(&ObjectRef::Snapshot(snapshot))? {
+            return Ok(None);
+        }
+        Ok(Some(files))
+    }
+
+    pub fn save_files_cache(&mut self, source: &ObjectId, snapshot: &ObjectId, files: &FilesCache) {
+        let Some(cache) = &self.cache else { return };
+        let result = files
+            .seal(&self.key, snapshot)
+            .map_err(crate::error::RepoError::from)
+            .and_then(|bytes| cache.write_files(source, &bytes));
+        if let Err(error) = result {
+            self.cache_warnings.push(error.to_string());
+        }
     }
 
     pub fn location(&self) -> String {
@@ -203,6 +332,7 @@ impl Repository {
         self.backend
             .put(&ObjectRef::Index(stored.id), &stored.bytes)?;
         self.stats.stored_bytes += stored.bytes.len() as u64;
+        self.cache_index(&stored.id, &stored.bytes);
         Ok(())
     }
 
