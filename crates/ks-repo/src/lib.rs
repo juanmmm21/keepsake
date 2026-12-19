@@ -3,6 +3,7 @@
 
 pub mod archiver;
 pub mod backend;
+pub mod cache;
 pub mod error;
 pub mod layout;
 pub mod local;
@@ -13,6 +14,7 @@ pub mod walk;
 
 pub use archiver::{BackupOptions, BackupSummary, backup};
 pub use backend::{Backend, BackendError, BackendResult};
+pub use cache::{Cache, source_id};
 pub use error::{RepoError, RepoResult};
 pub use layout::{LayoutError, ObjectKind, ObjectRef};
 pub use local::LocalBackend;
