@@ -1,13 +1,243 @@
-use std::process::ExitCode;
+mod format;
+mod passphrase;
 
-use clap::Parser;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::{Parser, Subcommand};
+use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Timestamp};
+use ks_repo::{BackupOptions, LocalBackend, Repository};
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
 #[derive(Debug, Parser)]
 #[command(name = "keepsake", version, about)]
-struct Cli {}
+struct Cli {
+    /// Repository location (a local folder).
+    #[arg(short, long, env = "KEEPSAKE_REPOSITORY", global = true)]
+    repo: Option<PathBuf>,
+
+    /// File holding the passphrase, readable only by its owner. Without it, keepsake asks on
+    /// the terminal. The passphrase itself is never accepted as an argument.
+    #[arg(long, env = "KEEPSAKE_PASSWORD_FILE", global = true)]
+    password_file: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Create a new, empty repository.
+    Init,
+    /// Back up files and folders into a new snapshot.
+    Backup {
+        /// Files or folders to back up.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Tag for the snapshot (can be repeated).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Host name stored in the snapshot (defaults to this machine's).
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// List the snapshots in the repository.
+    Snapshots,
+    /// List the contents of a snapshot.
+    Ls {
+        /// Snapshot id (or a unique prefix of it), or `latest`.
+        snapshot: String,
+    },
+    /// Restore a snapshot into a new or empty folder.
+    Restore {
+        /// Snapshot id (or a unique prefix of it), or `latest`.
+        snapshot: String,
+        /// Folder to restore into; it must not exist or be empty.
+        #[arg(long)]
+        target: PathBuf,
+    },
+}
+
+/// Salida cuando la copia terminó pero se saltó algo (mismo criterio que restic).
+const EXIT_PARTIAL: u8 = 3;
 
 fn main() -> ExitCode {
-    let _cli = Cli::parse();
-    ExitCode::SUCCESS
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("keepsake: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn now() -> Result<Timestamp, String> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "the system clock is set before 1970".to_owned())?;
+    Ok(Timestamp {
+        sec: i64::try_from(elapsed.as_secs())
+            .map_err(|_| "the system clock is out of range".to_owned())?,
+        nsec: elapsed.subsec_nanos(),
+    })
+}
+
+fn passphrase(cli: &Cli, confirm: bool) -> Result<Passphrase, String> {
+    match &cli.password_file {
+        Some(path) => passphrase::from_file(path),
+        None => passphrase::prompt(confirm),
+    }
+}
+
+fn backend(cli: &Cli) -> Result<Box<LocalBackend>, String> {
+    cli.repo
+        .as_ref()
+        .map(|path| Box::new(LocalBackend::new(path)))
+        .ok_or_else(|| "no repository given: use --repo or KEEPSAKE_REPOSITORY".to_owned())
+}
+
+fn open(cli: &Cli) -> Result<Repository, String> {
+    let backend = backend(cli)?;
+    let passphrase = passphrase(cli, false)?;
+    Repository::open(backend, &passphrase).map_err(|error| error.to_string())
+}
+
+fn run(cli: Cli) -> Result<ExitCode, String> {
+    let mut out = std::io::stdout().lock();
+    let print_error = |error: std::io::Error| format!("cannot write the output: {error}");
+    match &cli.command {
+        Command::Init => {
+            let backend = backend(&cli)?;
+            let passphrase = passphrase(&cli, true)?;
+            let now = u64::try_from(now()?.sec).unwrap_or(0);
+            let repo = Repository::init(
+                backend,
+                &passphrase,
+                KdfParams::default(),
+                ChunkerParams::default(),
+                now,
+            )
+            .map_err(|error| error.to_string())?;
+            writeln!(
+                out,
+                "created repository {} at {}",
+                repo.config().id,
+                repo.location()
+            )
+            .map_err(print_error)?;
+            writeln!(
+                out,
+                "keep the passphrase safe: without it the backups cannot be read by anyone, you included"
+            )
+            .map_err(print_error)?;
+        }
+        Command::Backup { paths, tags, host } => {
+            let mut repo = open(&cli)?;
+            let hostname = match host {
+                Some(host) => host.clone(),
+                None => gethostname::gethostname().to_string_lossy().into_owned(),
+            };
+            let options = BackupOptions {
+                hostname,
+                tags: tags.clone(),
+                time: now()?,
+            };
+            let summary =
+                ks_repo::backup(&mut repo, paths, options).map_err(|error| error.to_string())?;
+            for warning in &summary.warnings {
+                eprintln!("warning: {warning}");
+            }
+            let snapshot = summary.snapshot.map(|id| id.to_hex()).unwrap_or_default();
+            writeln!(
+                out,
+                "snapshot {} saved: {} files, {} folders, {} links, {} read, {} new ({} stored in {} packs)",
+                &snapshot[..snapshot.len().min(8)],
+                summary.files,
+                summary.dirs,
+                summary.symlinks,
+                format::bytes(summary.bytes_read),
+                format::bytes(summary.written.new_plain_bytes),
+                format::bytes(summary.written.stored_bytes),
+                summary.written.packs,
+            )
+            .map_err(print_error)?;
+            if !summary.warnings.is_empty() {
+                return Ok(ExitCode::from(EXIT_PARTIAL));
+            }
+        }
+        Command::Snapshots => {
+            let repo = open(&cli)?;
+            for (id, snapshot) in repo.snapshots().map_err(|error| error.to_string())? {
+                let paths: Vec<String> = snapshot
+                    .paths
+                    .iter()
+                    .map(|path| String::from_utf8_lossy(path).into_owned())
+                    .collect();
+                let tags = if snapshot.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{}]", snapshot.tags.join(", "))
+                };
+                writeln!(
+                    out,
+                    "{}  {}  {}  {}{tags}",
+                    &id.to_hex()[..8],
+                    format::utc(snapshot.time.sec),
+                    snapshot.hostname,
+                    paths.join(" ")
+                )
+                .map_err(print_error)?;
+            }
+        }
+        Command::Ls { snapshot } => {
+            let repo = open(&cli)?;
+            let (_, snapshot) = repo
+                .find_snapshot(snapshot)
+                .map_err(|error| error.to_string())?;
+            let mut lines = Vec::new();
+            ks_repo::walk(&repo, &snapshot.tree, &mut |path, node| {
+                let path = String::from_utf8_lossy(path);
+                lines.push(match &node.kind {
+                    NodeKind::Dir { .. } => format!("{path}/"),
+                    NodeKind::File { size, .. } => format!("{path}  {}", format::bytes(*size)),
+                    NodeKind::Symlink { target } => {
+                        format!("{path} -> {}", String::from_utf8_lossy(target))
+                    }
+                });
+            })
+            .map_err(|error| error.to_string())?;
+            for line in lines {
+                writeln!(out, "{line}").map_err(print_error)?;
+            }
+        }
+        Command::Restore { snapshot, target } => {
+            let repo = open(&cli)?;
+            let (id, snapshot) = repo
+                .find_snapshot(snapshot)
+                .map_err(|error| error.to_string())?;
+            let summary =
+                ks_repo::restore(&repo, &snapshot, target).map_err(|error| error.to_string())?;
+            writeln!(
+                out,
+                "restored snapshot {} into {}: {} files, {} folders, {} links, {}",
+                &id.to_hex()[..8],
+                target.display(),
+                summary.files,
+                summary.dirs,
+                summary.symlinks,
+                format::bytes(summary.bytes_written)
+            )
+            .map_err(print_error)?;
+            if summary.ownership_skipped > 0 {
+                eprintln!(
+                    "note: owner not restored on {} entries (only root can change it)",
+                    summary.ownership_skipped
+                );
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
