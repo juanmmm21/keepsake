@@ -49,7 +49,21 @@ fn build_selection(paths: &[PathBuf]) -> RepoResult<(Selection, Vec<Vec<u8>>)> {
             path: path.clone(),
             reason: reason.to_owned(),
         };
-        let absolute = std::path::absolute(path).map_err(|error| invalid(&error.to_string()))?;
+        // Las carpetas padre se resuelven (en macOS `/tmp` y `/var` son enlaces), pero la propia
+        // entrada no: si es un enlace, se copia el enlace.
+        let absolute = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => {
+                let parent = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                fs::canonicalize(parent)
+                    .map_err(|error| RepoError::fs("resolve", parent, error))?
+                    .join(name)
+            }
+            _ => fs::canonicalize(path).map_err(|error| RepoError::fs("resolve", path, error))?,
+        };
         fs::symlink_metadata(&absolute).map_err(|error| RepoError::fs("read", &absolute, error))?;
         let mut node = &mut root;
         for component in absolute.components() {
@@ -59,7 +73,9 @@ fn build_selection(paths: &[PathBuf]) -> RepoResult<(Selection, Vec<Vec<u8>>)> {
                     node = node.children.entry(name.as_bytes().to_vec()).or_default();
                 }
                 Component::ParentDir | Component::Prefix(_) => {
-                    return Err(invalid("the path contains '..'; give it without it"));
+                    return Err(invalid(
+                        "the path could not be resolved to a plain absolute path",
+                    ));
                 }
             }
         }
