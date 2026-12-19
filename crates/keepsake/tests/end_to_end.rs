@@ -1,0 +1,390 @@
+//! De punta a punta con el binario: init, backup, snapshots, ls y restore sobre un árbol
+//! generado, comparando bytes y metadatos de lo restaurado con el original.
+
+// Fichero de pruebas: las funciones auxiliares fuera de `#[test]` también pueden abortar.
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs::{self, File, Permissions};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, UNIX_EPOCH};
+
+struct Env {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    repo: PathBuf,
+    password: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let password = root.join("passphrase");
+        fs::write(&password, "a long test passphrase\n").unwrap();
+        fs::set_permissions(&password, Permissions::from_mode(0o600)).unwrap();
+        Self {
+            repo: root.join("repo"),
+            root,
+            password,
+            _dir: dir,
+        }
+    }
+
+    fn keepsake(&self, args: &[&OsStr]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_keepsake"))
+            .arg("--repo")
+            .arg(&self.repo)
+            .arg("--password-file")
+            .arg(&self.password)
+            .args(args)
+            .env_remove("KEEPSAKE_REPOSITORY")
+            .env_remove("KEEPSAKE_PASSWORD_FILE")
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&OsStr]) -> String {
+        let output = self.keepsake(args);
+        assert!(
+            output.status.success(),
+            "keepsake {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+}
+
+fn os(text: &str) -> &OsStr {
+    OsStr::new(text)
+}
+
+fn generated(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+fn set_mtime(path: &Path, sec: u64, nsec: u32) {
+    File::open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::new(sec, nsec))
+        .unwrap();
+}
+
+fn write(path: &Path, content: &[u8], mode: u32, sec: u64) {
+    fs::write(path, content).unwrap();
+    set_mtime(path, sec, 123_456_789);
+    fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+}
+
+/// Árbol con lo que suele romper una copia: vacíos, grandes, permisos raros, enlaces rotos y
+/// nombres que no son ASCII o ni siquiera UTF-8.
+fn build_source(src: &Path) {
+    fs::create_dir_all(src.join("nested/deep")).unwrap();
+    fs::create_dir(src.join("empty dir")).unwrap();
+    fs::create_dir(src.join("read-only dir")).unwrap();
+    write(&src.join("empty.txt"), b"", 0o644, 1_600_000_000);
+    write(
+        &src.join("small.txt"),
+        b"hello keepsake\n",
+        0o644,
+        1_600_000_001,
+    );
+    write(
+        &src.join("big.bin"),
+        &generated(20 * 1024 * 1024, 11),
+        0o600,
+        1_600_000_002,
+    );
+    write(
+        &src.join("nested/deep/notes.md"),
+        &generated(300_000, 12),
+        0o640,
+        1_600_000_003,
+    );
+    write(
+        &src.join("script.sh"),
+        b"#!/bin/sh\necho hi\n",
+        0o755,
+        1_600_000_004,
+    );
+    write(
+        &src.join("read-only.txt"),
+        b"do not touch",
+        0o444,
+        1_600_000_005,
+    );
+    write(
+        &src.join("read-only dir/inside.txt"),
+        b"inside",
+        0o644,
+        1_600_000_006,
+    );
+    write(
+        &src.join("with space and\nnewline"),
+        b"odd name",
+        0o644,
+        1_600_000_007,
+    );
+    write(&src.join("émoji 🎉"), b"unicode", 0o644, 1_600_000_008);
+    write(
+        &src.join("cafe\u{301}"),
+        b"decomposed",
+        0o644,
+        1_600_000_009,
+    );
+    // APFS no admite nombres que no sean UTF-8 y trata igual las dos formas de «é»: estos dos
+    // solo se prueban en Linux.
+    if cfg!(target_os = "linux") {
+        write(&src.join("caf\u{e9}"), b"composed", 0o644, 1_600_000_010);
+        write(
+            &src.join(OsStr::from_bytes(b"latin1 \xe9\xff")),
+            b"not utf-8",
+            0o644,
+            1_600_000_011,
+        );
+    }
+    symlink("small.txt", src.join("link")).unwrap();
+    symlink("../nowhere/at all", src.join("dangling")).unwrap();
+    for (dir, sec) in [("nested/deep", 3), ("nested", 2), ("empty dir", 1)] {
+        set_mtime(&src.join(dir), 1_500_000_000 + sec, 42);
+    }
+    fs::set_permissions(src.join("read-only dir"), Permissions::from_mode(0o555)).unwrap();
+    set_mtime(&src.join("read-only dir"), 1_500_000_010, 7);
+    set_mtime(src, 1_500_000_020, 9);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    File {
+        mode: u32,
+        mtime: (i64, i64),
+        content: Vec<u8>,
+    },
+    Dir {
+        mode: u32,
+        mtime: (i64, i64),
+    },
+    Link {
+        target: Vec<u8>,
+    },
+}
+
+fn snapshot_of(root: &Path) -> BTreeMap<Vec<u8>, Entry> {
+    let mut entries = BTreeMap::new();
+    collect(root, b"", &mut entries);
+    entries
+}
+
+fn collect(path: &Path, relative: &[u8], entries: &mut BTreeMap<Vec<u8>, Entry>) {
+    let metadata = fs::symlink_metadata(path).unwrap();
+    let mode = metadata.mode() & 0o7777;
+    let mtime = (metadata.mtime(), metadata.mtime_nsec());
+    let entry = if metadata.file_type().is_symlink() {
+        Entry::Link {
+            target: fs::read_link(path).unwrap().as_os_str().as_bytes().to_vec(),
+        }
+    } else if metadata.is_dir() {
+        for child in fs::read_dir(path).unwrap() {
+            let child = child.unwrap();
+            let mut child_relative = relative.to_vec();
+            child_relative.push(b'/');
+            child_relative.extend_from_slice(child.file_name().as_bytes());
+            collect(&child.path(), &child_relative, entries);
+        }
+        Entry::Dir { mode, mtime }
+    } else {
+        Entry::File {
+            mode,
+            mtime,
+            content: fs::read(path).unwrap(),
+        }
+    };
+    entries.insert(relative.to_vec(), entry);
+}
+
+fn restored_path(target: &Path, original: &Path) -> PathBuf {
+    target.join(original.strip_prefix("/").unwrap())
+}
+
+/// Devuelve el permiso de escritura a la carpeta de solo lectura para que se pueda borrar.
+fn make_writable(root: &Path) {
+    let dir = root.join("read-only dir");
+    if dir.exists() {
+        fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn backup_and_restore_round_trip() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir(&src).unwrap();
+    build_source(&src);
+    let original = snapshot_of(&src);
+
+    assert!(env.ok(&[os("init")]).contains("created repository"));
+    let first = env.ok(&[
+        os("backup"),
+        os("--tag"),
+        os("first"),
+        os("--host"),
+        os("laptop"),
+        src.as_os_str(),
+    ]);
+    assert!(first.contains("snapshot"), "{first}");
+
+    let listed = env.ok(&[os("ls"), os("latest")]);
+    assert!(listed.contains("/src/big.bin  20.0 MiB"), "{listed}");
+    assert!(listed.contains("/src/link -> small.txt"), "{listed}");
+
+    let target = env.root.join("restore");
+    env.ok(&[
+        os("restore"),
+        os("latest"),
+        os("--target"),
+        target.as_os_str(),
+    ]);
+    let restored = restored_path(&target, &src);
+    assert_eq!(snapshot_of(&restored), original);
+
+    // Segunda copia sin cambios: no se guarda ningún dato. Solo cambian unos bytes de árbol,
+    // los de las carpetas padre del temporal, cuya fecha cambia al crear `restore` a su lado.
+    let second = env.ok(&[os("backup"), src.as_os_str()]);
+    assert!(second.contains(" B new ("), "{second}");
+    let snapshots = env.ok(&[os("snapshots")]);
+    assert_eq!(snapshots.lines().count(), 2, "{snapshots}");
+    assert!(
+        snapshots.contains("laptop") && snapshots.contains("[first]"),
+        "{snapshots}"
+    );
+
+    // Restaurar encima de algo es un error: keepsake no pisa nada.
+    let again = env.keepsake(&[
+        os("restore"),
+        os("latest"),
+        os("--target"),
+        target.as_os_str(),
+    ]);
+    assert!(!again.status.success());
+
+    make_writable(&src);
+    make_writable(&restored);
+}
+
+#[test]
+fn an_edited_file_only_uploads_what_changed() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir(&src).unwrap();
+    let mut content = generated(8 * 1024 * 1024, 5);
+    fs::write(src.join("large.bin"), &content).unwrap();
+    env.ok(&[os("init")]);
+    env.ok(&[os("backup"), src.as_os_str()]);
+    let size_before = dir_size(&env.repo);
+
+    content.splice(
+        4_000_000..4_000_000,
+        b"a few new bytes in the middle".iter().copied(),
+    );
+    fs::write(src.join("large.bin"), &content).unwrap();
+    env.ok(&[os("backup"), src.as_os_str()]);
+    let growth = dir_size(&env.repo) - size_before;
+    assert!(
+        growth < 4 * 1024 * 1024,
+        "an 8 MiB file grew the repository by {growth} bytes"
+    );
+
+    let target = env.root.join("restore");
+    env.ok(&[
+        os("restore"),
+        os("latest"),
+        os("--target"),
+        target.as_os_str(),
+    ]);
+    assert_eq!(
+        fs::read(restored_path(&target, &src).join("large.bin")).unwrap(),
+        content
+    );
+}
+
+#[test]
+fn wrong_passphrase_and_tampered_packs_fail_loudly() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("data.txt"), generated(100_000, 9)).unwrap();
+    env.ok(&[os("init")]);
+    env.ok(&[os("backup"), src.as_os_str()]);
+
+    let wrong = env.root.join("wrong");
+    fs::write(&wrong, "not the passphrase").unwrap();
+    fs::set_permissions(&wrong, Permissions::from_mode(0o600)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_keepsake"))
+        .args([
+            os("--repo"),
+            env.repo.as_os_str(),
+            os("--password-file"),
+            wrong.as_os_str(),
+            os("snapshots"),
+        ])
+        .env_remove("KEEPSAKE_REPOSITORY")
+        .env_remove("KEEPSAKE_PASSWORD_FILE")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("passphrase"));
+
+    for shard in fs::read_dir(env.repo.join("data")).unwrap() {
+        for pack in fs::read_dir(shard.unwrap().path()).unwrap() {
+            let path = pack.unwrap().path();
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[10] ^= 0x01;
+            fs::write(&path, bytes).unwrap();
+        }
+    }
+    let target = env.root.join("restore");
+    let output = env.keepsake(&[
+        os("restore"),
+        os("latest"),
+        os("--target"),
+        target.as_os_str(),
+    ]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("authentication"));
+}
+
+#[test]
+fn the_passphrase_file_must_be_private() {
+    let env = Env::new();
+    fs::set_permissions(&env.password, Permissions::from_mode(0o644)).unwrap();
+    let output = env.keepsake(&[os("init")]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("chmod 600"));
+    assert!(!env.repo.join("config").exists());
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0;
+    for entry in fs::read_dir(path).unwrap() {
+        let entry = entry.unwrap();
+        let metadata = entry.metadata().unwrap();
+        total += if metadata.is_dir() {
+            dir_size(&entry.path())
+        } else {
+            metadata.len()
+        };
+    }
+    total
+}
