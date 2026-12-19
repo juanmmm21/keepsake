@@ -18,6 +18,7 @@ struct Env {
     root: PathBuf,
     repo: PathBuf,
     password: PathBuf,
+    cache: PathBuf,
 }
 
 impl Env {
@@ -29,6 +30,7 @@ impl Env {
         fs::set_permissions(&password, Permissions::from_mode(0o600)).unwrap();
         Self {
             repo: root.join("repo"),
+            cache: root.join("cache"),
             root,
             password,
             _dir: dir,
@@ -44,6 +46,8 @@ impl Env {
             .args(args)
             .env_remove("KEEPSAKE_REPOSITORY")
             .env_remove("KEEPSAKE_PASSWORD_FILE")
+            // Nunca la caché real de quien lance las pruebas.
+            .env("KEEPSAKE_CACHE_DIR", &self.cache)
             .output()
             .unwrap()
     }
@@ -317,6 +321,45 @@ fn an_edited_file_only_uploads_what_changed() {
         fs::read(restored_path(&target, &src).join("large.bin")).unwrap(),
         content
     );
+}
+
+#[test]
+fn a_second_backup_reads_only_what_changed() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("large.bin"), generated(3 * 1024 * 1024, 9)).unwrap();
+    fs::write(src.join("notes.txt"), b"first version").unwrap();
+    fs::write(src.join("other.txt"), b"left alone").unwrap();
+    // Lo tocado en el mismo segundo en que empieza una copia no entra en la caché (podría
+    // volver a cambiar sin que se note): se deja pasar ese segundo.
+    std::thread::sleep(Duration::from_millis(1100));
+    env.ok(&[os("init")]);
+    let first = env.ok(&[os("backup"), src.as_os_str()]);
+    assert!(first.contains("3 files (0 unchanged)"), "{first}");
+    assert!(env.cache.join("CACHEDIR.TAG").is_file());
+
+    let second = env.ok(&[os("backup"), src.as_os_str()]);
+    assert!(second.contains("3 files (3 unchanged)"), "{second}");
+    assert!(second.contains(" 0 B read,"), "{second}");
+
+    fs::write(src.join("notes.txt"), b"second version, longer").unwrap();
+    let third = env.ok(&[os("backup"), src.as_os_str()]);
+    assert!(third.contains("3 files (2 unchanged)"), "{third}");
+    assert!(third.contains(" 22 B read,"), "{third}");
+
+    let uncached = env.ok(&[os("--no-cache"), os("backup"), src.as_os_str()]);
+    assert!(uncached.contains("3 files (0 unchanged)"), "{uncached}");
+
+    let target = env.root.join("restore");
+    env.ok(&[
+        os("restore"),
+        os("latest"),
+        os("--target"),
+        target.as_os_str(),
+    ]);
+    let restored = restored_path(&target, &src);
+    assert_eq!(snapshot_of(&restored), snapshot_of(&src));
 }
 
 #[test]
