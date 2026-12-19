@@ -1,0 +1,17 @@
+[package]
+name = "ks-repo"
+description = "keepsake repository on top of a storage backend: layout, packs, indexes and snapshots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ks-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "keepsake"
+description = "Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+
+[lints]
+workspace = true
