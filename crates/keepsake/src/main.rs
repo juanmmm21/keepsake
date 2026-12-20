@@ -14,9 +14,9 @@ use clap::{Parser, Subcommand};
 use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Timestamp};
 use ks_repo::{
     Backend, BackupOptions, BackupProgress, BackupSummary, Exclusions, GroupBy, GroupKey,
-    GroupPlan, LocalBackend, LockKind, Rate, RepoError, RepoLock, Repository, RetentionPolicy,
-    RetryEvent, RetryPolicy, RetryingBackend, S3Backend, S3Config, SftpBackend, SftpConfig,
-    ThrottledBackend,
+    GroupPlan, LocalBackend, LockKind, PruneOptions, PruneReport, Rate, RepoError, RepoLock,
+    Repository, RetentionPolicy, RetryEvent, RetryPolicy, RetryingBackend, S3Backend, S3Config,
+    SftpBackend, SftpConfig, ThrottledBackend,
 };
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
@@ -160,6 +160,32 @@ enum Command {
         /// Remove the snapshots. Without it, nothing is removed.
         #[arg(long)]
         apply: bool,
+    },
+    /// Free the space of data that no snapshot uses any more, without ever breaking one.
+    ///
+    /// It works in two passes. Each run first deletes what an earlier run marked at least
+    /// --margin ago, after checking again that no snapshot has started using it, and then marks
+    /// what is unused now: packs with no data in use, packs left behind by interrupted backups,
+    /// and packs with more than --max-unused percent unused, whose data in use is first copied
+    /// to new packs. Marked data can still be read but new backups never reuse it. Running prune
+    /// regularly (after forget, for instance) gives the space back one margin later.
+    Prune {
+        /// Only show what would be deleted and marked.
+        #[arg(long)]
+        dry_run: bool,
+        /// How long marked data waits before a later prune deletes it, such as 24h, 90m or 48h.
+        /// A backup that was already running when the data was marked has this long to finish.
+        #[arg(long, value_name = "DURATION", default_value = "24h", value_parser = parse_margin)]
+        margin: std::time::Duration,
+        /// Repack packs with more than this percentage of unused space (0 to 100). Lower frees
+        /// more space and downloads and uploads more data.
+        #[arg(
+            long,
+            value_name = "PERCENT",
+            default_value_t = 25,
+            value_parser = clap::value_parser!(u8).range(0..=100)
+        )]
+        max_unused: u8,
     },
     /// Remove abandoned locks: not refreshed for 30 minutes, or left by a process of this
     /// machine that no longer runs. Abandoned locks are also removed by any command that locks.
@@ -351,6 +377,100 @@ fn forget_text(plan: &[GroupPlan], zone: &jiff::tz::TimeZone) -> Vec<String> {
     lines
 }
 
+/// `24h`, `90m`, `1h 30m` o ISO 8601 (`PT24H`); nunca negativo. Sin días: `jiff` no los
+/// admite en una duración fija, y `48h` se entiende igual.
+fn parse_margin(text: &str) -> Result<std::time::Duration, String> {
+    let parsed: jiff::SignedDuration = text
+        .parse()
+        .map_err(|error| format!("{text:?} is not a duration such as 24h or 90m: {error}"))?;
+    std::time::Duration::try_from(parsed).map_err(|_| format!("{text:?} is negative"))
+}
+
+fn prune_text(report: &PruneReport, zone: &jiff::tz::TimeZone) -> Vec<String> {
+    let mut lines = Vec::new();
+    let (deleted, marked, freed) = if report.dry_run {
+        ("would delete", "would mark", "would be freed")
+    } else {
+        ("deleted", "marked", "freed")
+    };
+    let swept = &report.swept;
+    if swept.deletions > 0 {
+        lines.push(format!(
+            "{deleted} {} and {} from {}: about {} {freed}",
+            format::count(swept.packs_deleted, "pack"),
+            match swept.indexes_deleted {
+                1 => "1 index".to_owned(),
+                n => format!("{n} indexes"),
+            },
+            format::count(swept.deletions, "earlier prune"),
+            format::bytes(swept.bytes_freed)
+        ));
+    }
+    if swept.packs_in_use_again > 0 {
+        lines.push(format!(
+            "kept {} marked earlier: snapshots made since then use them",
+            format::count(swept.packs_in_use_again, "pack")
+        ));
+    }
+    let mark = &report.marked;
+    lines.push(format!(
+        "checked {} using {} in {}",
+        format::count(mark.snapshots, "snapshot"),
+        format::count(mark.live_blobs, "blob"),
+        format::count(mark.packs, "pack")
+    ));
+    let mut parts = Vec::new();
+    if mark.unused_packs > 0 {
+        parts.push(format!(
+            "{} unused",
+            format::count(mark.unused_packs, "pack")
+        ));
+    }
+    if mark.orphan_packs > 0 {
+        parts.push(format!(
+            "{} left by interrupted backups",
+            format::count(mark.orphan_packs, "pack")
+        ));
+    }
+    if mark.repacked_packs > 0 {
+        let copied = if report.dry_run {
+            format!("{} to copy", format::bytes(mark.repacked_bytes))
+        } else {
+            format!(
+                "{} copied into {}",
+                format::bytes(mark.repacked_bytes),
+                format::count(mark.new_packs, "new pack")
+            )
+        };
+        parts.push(format!(
+            "{} repacked ({} in use, {copied})",
+            format::count(mark.repacked_packs, "pack"),
+            format::count(mark.repacked_blobs, "blob")
+        ));
+    }
+    if parts.is_empty() {
+        lines.push("nothing new to mark".to_owned());
+    } else {
+        lines.push(format!(
+            "{marked} {}: about {} to free",
+            parts.join(", "),
+            format::bytes(mark.bytes_to_free)
+        ));
+    }
+    for waiting in &report.waiting {
+        lines.push(format!(
+            "pending deletion {} ({}) can be deleted by a prune from {}",
+            &waiting.id.to_hex()[..8],
+            format::count(waiting.packs, "pack"),
+            local_time(waiting.due, zone)
+        ));
+    }
+    if report.dry_run {
+        lines.push("dry run: nothing deleted, marked or written".to_owned());
+    }
+    lines
+}
+
 /// Salida cuando la copia terminó pero se saltó algo (mismo criterio que restic).
 const EXIT_PARTIAL: u8 = 3;
 
@@ -477,6 +597,9 @@ fn cache_root(cli: &Cli) -> Option<PathBuf> {
 fn print_cache_warnings(repo: &mut Repository) {
     for warning in repo.take_cache_warnings() {
         eprintln!("note: cache: {warning}");
+    }
+    for note in repo.take_notes() {
+        eprintln!("note: {note}");
     }
 }
 
@@ -827,6 +950,33 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     )
                     .map_err(print_error)?;
                 }
+            }
+        }
+        Command::Prune {
+            dry_run,
+            margin,
+            max_unused,
+        } => {
+            let mut repo = open(&cli)?;
+            let held = if *dry_run {
+                None
+            } else {
+                Some(lock(&repo, LockKind::Exclusive)?)
+            };
+            let options = PruneOptions {
+                now: now()?,
+                margin: *margin,
+                max_unused: f64::from(*max_unused) / 100.0,
+                hostname: this_host(),
+            };
+            let result = repo.prune(held.as_ref(), &options);
+            if let Some(held) = held {
+                release(held);
+            }
+            let report = result.map_err(|error| error.to_string())?;
+            print_cache_warnings(&mut repo);
+            for line in prune_text(&report, &jiff::tz::TimeZone::system()) {
+                writeln!(out, "{line}").map_err(print_error)?;
             }
         }
         Command::Unlock { all } => {
