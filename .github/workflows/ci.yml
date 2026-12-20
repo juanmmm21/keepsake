@@ -44,3 +44,6 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # S3 contra un servidor compatible en Docker; los runners de macOS no traen Docker.
+      - if: runner.os == 'Linux'
+        run: scripts/s3-test.sh -- --locked
