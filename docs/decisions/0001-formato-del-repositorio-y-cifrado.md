@@ -39,6 +39,7 @@ data/<xx>/<id>         paquetes de trozos (~16 MiB)
 index/<id>             qué trozo está en qué paquete, con desplazamiento y longitud
 snapshots/<id>         una instantánea: equipo, rutas, fecha, etiquetas y su árbol raíz
 locks/<id>             bloqueos (ver «Concurrencia»)
+deletions/<id>         borrados pendientes del prune: paquetes e índices marcados y cuándo
 ```
 
 ### Claves
