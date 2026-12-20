@@ -96,6 +96,22 @@ impl Repository {
         passphrase: &Passphrase,
         cache_root: Option<&Path>,
     ) -> RepoResult<Self> {
+        let mut repository = Self::open_unindexed(backend, passphrase)?;
+        if let Some(root) = cache_root {
+            match Cache::open(root, &repository.config.id) {
+                Ok(cache) => repository.cache = Some(cache),
+                Err(error) => repository
+                    .cache_warnings
+                    .push(format!("working without the local cache: {error}")),
+            }
+        }
+        repository.load_index()?;
+        Ok(repository)
+    }
+
+    /// Abre el repositorio sin caché y sin cargar los índices: para `check`, que lee cada
+    /// índice por su cuenta y tiene que poder decir cuál está dañado en vez de no abrir.
+    pub fn open_unindexed(backend: Box<dyn Backend>, passphrase: &Passphrase) -> RepoResult<Self> {
         let location = backend.location();
         let config_bytes = match backend.get(&ObjectRef::Config, None) {
             Ok(bytes) => bytes,
@@ -121,17 +137,7 @@ impl Repository {
             }
         }
         let (key, config) = opened.ok_or(RepoError::WrongPassphrase { location })?;
-        let mut repository = Self::assemble(backend, key, config);
-        if let Some(root) = cache_root {
-            match Cache::open(root, &repository.config.id) {
-                Ok(cache) => repository.cache = Some(cache),
-                Err(error) => repository
-                    .cache_warnings
-                    .push(format!("working without the local cache: {error}")),
-            }
-        }
-        repository.load_index()?;
-        Ok(repository)
+        Ok(Self::assemble(backend, key, config))
     }
 
     /// Carga los índices. Los paquetes que un prune ya marcó para borrar quedan solo para leer
