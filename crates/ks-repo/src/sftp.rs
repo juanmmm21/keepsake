@@ -364,6 +364,17 @@ impl SftpBackend {
         Ok(names)
     }
 
+    async fn file_size(
+        &self,
+        object: &ObjectRef,
+        file: &russh_sftp::client::fs::File,
+    ) -> BackendResult<u64> {
+        file.metadata()
+            .await
+            .map(|metadata| metadata.len())
+            .map_err(|error| self.error(object, &error))
+    }
+
     async fn exists_remote(&self, object: &ObjectRef) -> BackendResult<bool> {
         match self.sftp.metadata(self.remote(&object.path())).await {
             Ok(_) => Ok(true),
@@ -551,23 +562,28 @@ impl Backend for SftpBackend {
                 .open(self.remote(&relative))
                 .await
                 .map_err(|error| self.error(object, &error))?;
-            let size = file
-                .metadata()
-                .await
-                .map_err(|error| self.error(object, &error))?
-                .len();
-            let range = range.unwrap_or(0..size);
-            check_range(object, size, &range)?;
+            let Some(range) = range else {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)
+                    .await
+                    .map_err(|error| self.io_error(&relative, error))?;
+                return Ok(bytes);
+            };
+            if range.is_empty() {
+                check_range(object, self.file_size(object, &file).await?, &range)?;
+                return Ok(Vec::new());
+            }
+            // Se lee sin preguntar antes el tamaño (una ida y vuelta menos por trozo leído); el
+            // tamaño solo se mira si faltan bytes, para decir que el objeto está truncado.
             let mut bytes = vec![0u8; (range.end - range.start) as usize];
-            if !bytes.is_empty() {
-                file.seek(SeekFrom::Start(range.start))
-                    .await
-                    .map_err(|error| self.io_error(&relative, error))?;
-                // Si el fichero encoge entre el tamaño y la lectura, `read_exact` falla: nunca se
-                // devuelven menos bytes de los pedidos.
-                file.read_exact(&mut bytes)
-                    .await
-                    .map_err(|error| self.io_error(&relative, error))?;
+            file.seek(SeekFrom::Start(range.start))
+                .await
+                .map_err(|error| self.io_error(&relative, error))?;
+            if let Err(error) = file.read_exact(&mut bytes).await {
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    check_range(object, self.file_size(object, &file).await?, &range)?;
+                }
+                return Err(self.io_error(&relative, error));
             }
             Ok(bytes)
         })
@@ -616,6 +632,9 @@ async fn open_session(
     let files = known_hosts_files(config);
     let mut ssh_config = client::Config {
         keepalive_interval: Some(KEEPALIVE_INTERVAL),
+        // Cada lectura de un trozo son peticiones pequeñas que esperan respuesta: con Nagle,
+        // cada una se queda en el socket esperando un ACK retrasado.
+        nodelay: true,
         ..Default::default()
     };
     ssh_config.preferred.key = Cow::Owned(prefer_recorded(
