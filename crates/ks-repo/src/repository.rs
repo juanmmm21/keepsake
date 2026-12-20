@@ -5,23 +5,24 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use ks_core::{
-    BlobType, ChunkerParams, FilesCache, Index, IndexFile, IndexedPack, KdfParams, KeyFile,
-    MasterKey, ObjectId, PackWriter, Passphrase, RepoConfig, Snapshot, Tree, decode_blob,
-    encode_blob,
+    BlobType, ChunkerParams, FilesCache, Index, IndexFile, KdfParams, KeyFile, MasterKey, ObjectId,
+    Passphrase, RepoConfig, Snapshot, Tree, decode_blob, encode_blob,
 };
 
 use crate::backend::{Backend, BackendError};
 use crate::cache::Cache;
 use crate::error::{RepoError, RepoResult};
 use crate::layout::{ObjectKind, ObjectRef};
+use crate::packer::{Packer, Uploader, WriteStats, write_stats};
 
-/// Lo escrito en esta sesión, para el resumen de una copia.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WriteStats {
-    pub new_blobs: u64,
-    pub new_plain_bytes: u64,
-    pub packs: u64,
-    pub stored_bytes: u64,
+/// Préstamos separados del repositorio para escribir desde varios hilos: el almacén, la clave y
+/// el índice se leen a la vez; el `Packer` y el `Uploader` son cada uno de un solo dueño.
+pub(crate) struct WriteParts<'a> {
+    pub backend: &'a dyn Backend,
+    pub key: &'a MasterKey,
+    pub index: &'a Index,
+    pub packer: &'a mut Packer,
+    pub uploader: &'a mut Uploader,
 }
 
 pub struct Repository {
@@ -29,13 +30,10 @@ pub struct Repository {
     key: MasterKey,
     config: RepoConfig,
     index: Index,
-    data_pack: PackWriter,
-    tree_pack: PackWriter,
+    packer: Packer,
+    uploader: Uploader,
     /// Trozos metidos en paquetes que aún no se han subido.
     pending: HashSet<(BlobType, ObjectId)>,
-    /// Paquetes ya subidos que todavía no aparecen en ningún `index/`.
-    unindexed: IndexFile,
-    stats: WriteStats,
     cache: Option<Cache>,
     /// Problemas de la caché local: no cortan nada (se tira del almacén), pero se avisan.
     cache_warnings: Vec<String>,
@@ -48,11 +46,9 @@ impl Repository {
             key,
             config,
             index: Index::new(),
-            data_pack: PackWriter::new(BlobType::Data),
-            tree_pack: PackWriter::new(BlobType::Tree),
+            packer: Packer::new(),
+            uploader: Uploader::default(),
             pending: HashSet::new(),
-            unindexed: IndexFile::default(),
-            stats: WriteStats::default(),
             cache: None,
             cache_warnings: Vec::new(),
         }
@@ -265,7 +261,32 @@ impl Repository {
     }
 
     pub fn stats(&self) -> WriteStats {
-        self.stats
+        write_stats(&self.packer, &self.uploader)
+    }
+
+    pub(crate) fn write_parts(&mut self) -> WriteParts<'_> {
+        WriteParts {
+            backend: self.backend.as_ref(),
+            key: &self.key,
+            index: &self.index,
+            packer: &mut self.packer,
+            uploader: &mut self.uploader,
+        }
+    }
+
+    /// Recoge lo que el `Uploader` subió: sus trozos pasan al índice en memoria y los índices
+    /// escritos, a la caché local.
+    pub(crate) fn absorb_written(&mut self) {
+        let (packs, indexes) = self.uploader.take_written();
+        for pack in packs {
+            self.index.insert_pack(&pack.id, &pack.blobs);
+            for entry in &pack.blobs {
+                self.pending.remove(&(entry.blob_type, entry.id));
+            }
+        }
+        for stored in indexes {
+            self.cache_index(&stored.id, &stored.bytes);
+        }
     }
 
     /// Guarda un trozo si no estaba ya (deduplicación) y devuelve su id.
@@ -275,65 +296,34 @@ impl Repository {
             return Ok(id);
         }
         let blob = encode_blob(&self.key, blob_type, plaintext)?;
-        let writer = match blob_type {
-            BlobType::Data => &mut self.data_pack,
-            BlobType::Tree => &mut self.tree_pack,
-        };
-        writer.add(blob)?;
-        let full = writer.is_full();
         self.pending.insert((blob_type, id));
-        self.stats.new_blobs += 1;
-        self.stats.new_plain_bytes += plaintext.len() as u64;
-        if full {
-            self.upload_pack(blob_type)?;
-        }
-        Ok(id)
+        let written = self.write_blob(blob, plaintext.len() as u64);
+        self.absorb_written();
+        written.map(|()| id)
     }
 
-    fn upload_pack(&mut self, blob_type: BlobType) -> RepoResult<()> {
-        let writer = match blob_type {
-            BlobType::Data => &mut self.data_pack,
-            BlobType::Tree => &mut self.tree_pack,
-        };
-        if writer.is_empty() {
-            return Ok(());
+    fn write_blob(&mut self, blob: ks_core::EncodedBlob, plain_len: u64) -> RepoResult<()> {
+        if let Some(pack) = self.packer.add(&self.key, blob, plain_len)? {
+            self.uploader
+                .upload(self.backend.as_ref(), &self.key, pack)?;
         }
-        let finished = std::mem::replace(writer, PackWriter::new(blob_type)).finish(&self.key)?;
-        match self
-            .backend
-            .put(&ObjectRef::Pack(finished.id), &finished.bytes)
-        {
-            // El nombre es el hash de los bytes: si ya está, es el mismo paquete.
-            Ok(()) | Err(BackendError::AlreadyExists { .. }) => {}
-            Err(error) => return Err(error.into()),
-        }
-        self.stats.packs += 1;
-        self.stats.stored_bytes += finished.bytes.len() as u64;
-        self.index.insert_pack(&finished.id, &finished.entries);
-        for entry in &finished.entries {
-            self.pending.remove(&(entry.blob_type, entry.id));
-        }
-        self.unindexed.packs.push(IndexedPack {
-            id: finished.id,
-            blobs: finished.entries,
-        });
         Ok(())
     }
 
     /// Sube los paquetes abiertos y después el índice que los referencia. Hasta que esto
     /// termina, nada apunta a esos trozos.
     pub fn flush(&mut self) -> RepoResult<()> {
-        self.upload_pack(BlobType::Data)?;
-        self.upload_pack(BlobType::Tree)?;
-        if self.unindexed.packs.is_empty() {
-            return Ok(());
+        let flushed = self.flush_open();
+        self.absorb_written();
+        flushed
+    }
+
+    fn flush_open(&mut self) -> RepoResult<()> {
+        for pack in self.packer.close_open(&self.key)? {
+            self.uploader
+                .upload(self.backend.as_ref(), &self.key, pack)?;
         }
-        let stored = std::mem::take(&mut self.unindexed).seal(&self.key)?;
-        self.backend
-            .put(&ObjectRef::Index(stored.id), &stored.bytes)?;
-        self.stats.stored_bytes += stored.bytes.len() as u64;
-        self.cache_index(&stored.id, &stored.bytes);
-        Ok(())
+        self.uploader.write_index(self.backend.as_ref(), &self.key)
     }
 
     /// Guarda una instantánea después de `flush`, para que todo lo que nombra ya esté indexado.
@@ -519,5 +509,39 @@ mod tests {
         repo.flush().unwrap();
         assert_eq!(backend.list(ObjectKind::Pack).unwrap().len(), 2);
         assert_eq!(backend.list(ObjectKind::Index).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_partial_index_is_written_every_few_packs() {
+        let backend = std::sync::Arc::new(MemoryBackend::new());
+        let mut repo =
+            Repository::init(Box::new(backend.clone()), &passphrase(), FAST, SMALL, 1).unwrap();
+        let mut state = 7u64;
+        let mut chunk: Vec<u8> = (0..1024 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let mut saved = Vec::new();
+        let mut counter = 0u64;
+        while backend.list(ObjectKind::Pack).unwrap().len() < crate::packer::PACKS_PER_INDEX {
+            // Mismo relleno aleatorio (no se comprime) con un contador delante: trozos distintos
+            // sin generar cientos de MiB.
+            counter += 1;
+            chunk[..8].copy_from_slice(&counter.to_le_bytes());
+            saved.push(repo.save_blob(BlobType::Data, &chunk).unwrap());
+        }
+        // Sin `flush`: lo que ya está en paquetes subidos se ve desde otra apertura.
+        assert_eq!(backend.list(ObjectKind::Index).unwrap().len(), 1);
+        let reopened = Repository::open(Box::new(backend.clone()), &passphrase()).unwrap();
+        assert_eq!(reopened.index().len(), saved.len());
+        assert!(
+            saved
+                .iter()
+                .all(|id| reopened.index().contains(BlobType::Data, id))
+        );
     }
 }

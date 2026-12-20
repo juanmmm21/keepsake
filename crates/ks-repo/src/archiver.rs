@@ -3,27 +3,41 @@
 //! El árbol de la instantánea reproduce las rutas absolutas desde `/` (como restic): copiar
 //! `/home/alice/docs` y `/etc` da un árbol raíz con `home/alice/docs` y `etc`, donde las carpetas
 //! intermedias guardan sus metadatos pero solo las entradas elegidas.
+//!
+//! La copia va en cuatro papeles: un recorrido (este hilo) que lista carpetas y monta los
+//! árboles, varios hilos que leen, trocean, comprimen y cifran ficheros, uno que llena los
+//! paquetes y otro que los sube, para que esperar al almacén no pare a los demás. Los canales son acotados, así que la memoria no crece con el tamaño de
+//! los ficheros. El resultado no depende del número de hilos: cada fichero lo trocea un solo
+//! hilo, en orden, y cada carpeta se cierra con sus entradas en el orden de siempre.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
+use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
 
 use ks_core::{
-    BlobType, FileStamp, FilesCache, Node, NodeKind, ObjectId, Snapshot, Timestamp, Tree,
+    BlobType, ChunkError, ChunkerParams, EncodedBlob, FileStamp, FilesCache, FinishedPack, Index,
+    MasterKey, Node, NodeKind, ObjectId, Snapshot, Timestamp, Tree, encode_blob,
 };
 
 use crate::cache::source_id;
 use crate::error::{RepoError, RepoResult};
-use crate::repository::{Repository, WriteStats};
+use crate::packer::WriteStats;
+use crate::repository::{Repository, WriteParts};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackupOptions {
     pub hostname: String,
     pub tags: Vec<String>,
     pub time: Timestamp,
+    /// Hilos que leen, trocean, comprimen y cifran ficheros; `None` pone uno por núcleo.
+    pub threads: Option<NonZeroUsize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -123,14 +137,165 @@ fn file_stamp(metadata: &Metadata) -> FileStamp {
     }
 }
 
-struct Archiver<'a> {
-    repo: &'a mut Repository,
+/// Lo que comparten el recorrido y los hilos de ficheros mientras dura la copia.
+struct Shared<'a> {
+    key: &'a MasterKey,
+    /// El índice tal como estaba al empezar: durante la copia nadie lo cambia, y lo nuevo de
+    /// esta copia lo lleva `claimed`.
+    index: &'a Index,
+    chunker: ChunkerParams,
+    seed: u64,
+    /// Trozos que esta copia ya ha mandado guardar. El primer hilo que llega con uno lo cifra;
+    /// los demás solo apuntan su id, sin gastar en comprimir y cifrar lo que no se va a subir.
+    claimed: Mutex<HashSet<(BlobType, ObjectId)>>,
+}
+
+impl Shared<'_> {
+    /// El id del trozo y, si es nuevo para el repositorio, el trozo cifrado para guardarlo.
+    fn claim(
+        &self,
+        blob_type: BlobType,
+        plaintext: &[u8],
+    ) -> RepoResult<(ObjectId, Option<EncodedBlob>)> {
+        let id = self.key.blob_id(plaintext);
+        if self.index.contains(blob_type, &id) {
+            return Ok((id, None));
+        }
+        // Un pánico en otro hilo no deja el conjunto a medias (insertar es una sola operación),
+        // así que el cerrojo envenenado se puede seguir usando.
+        let fresh = self
+            .claimed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((blob_type, id));
+        if !fresh {
+            return Ok((id, None));
+        }
+        Ok((id, Some(encode_blob(self.key, blob_type, plaintext)?)))
+    }
+
+    /// Manda guardar un trozo si hace falta y devuelve su id.
+    fn store(
+        &self,
+        uploads: &SyncSender<Upload>,
+        blob_type: BlobType,
+        plaintext: &[u8],
+    ) -> RepoResult<ObjectId> {
+        let (id, blob) = self.claim(blob_type, plaintext)?;
+        if let Some(blob) = blob {
+            uploads
+                .send(Upload {
+                    blob,
+                    plain_len: plaintext.len() as u64,
+                })
+                .map_err(|_| RepoError::PipelineStopped)?;
+        }
+        Ok(id)
+    }
+}
+
+/// Un trozo cifrado camino del dueño de los paquetes.
+struct Upload {
+    blob: EncodedBlob,
+    plain_len: u64,
+}
+
+struct FileJob {
+    path: PathBuf,
+    reply: SyncSender<RepoResult<FileRead>>,
+}
+
+enum FileRead {
+    Done {
+        content: Vec<ObjectId>,
+        size: u64,
+    },
+    /// No se pudo leer: la copia sigue sin él y lo avisa.
+    Skipped {
+        reason: String,
+    },
+}
+
+/// Lee y trocea un fichero. `buffer` es del hilo y se reutiliza de un fichero a otro.
+fn read_file(
+    shared: &Shared<'_>,
+    uploads: &SyncSender<Upload>,
+    path: &Path,
+    buffer: &mut Vec<u8>,
+) -> RepoResult<FileRead> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            return Ok(FileRead::Skipped {
+                reason: format!("could not open: {error}"),
+            });
+        }
+    };
+    let mut content = Vec::new();
+    let chunked = shared.chunker.for_each_chunk(
+        file,
+        shared.seed,
+        &path.display().to_string(),
+        buffer,
+        |chunk| {
+            content.push(shared.store(uploads, BlobType::Data, chunk)?);
+            Ok(())
+        },
+    );
+    match chunked {
+        Ok(size) => Ok(FileRead::Done { content, size }),
+        // Los trozos ya guardados quedan sin referencia; los recogerá el prune.
+        Err(ChunkError::Read(error)) => Ok(FileRead::Skipped {
+            reason: format!("read failed, file skipped: {error}"),
+        }),
+        Err(ChunkError::Params(error)) => Err(error.into()),
+        Err(ChunkError::Sink(error)) => Err(error),
+    }
+}
+
+fn file_worker(shared: &Shared<'_>, uploads: SyncSender<Upload>, jobs: &Mutex<Receiver<FileJob>>) {
+    let mut buffer = Vec::new();
+    loop {
+        // El cerrojo se suelta al acabar la sentencia: mientras uno espera trabajo, los demás
+        // esperan al cerrojo, y nadie lo tiene mientras lee un fichero.
+        let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).recv();
+        let Ok(job) = job else { return };
+        let read = read_file(shared, &uploads, &job.path, &mut buffer);
+        // Si el recorrido ya se paró por un error, nadie espera esta respuesta.
+        let _ = job.reply.send(read);
+    }
+}
+
+/// Una entrada de una carpeta abierta: ya hecha, o un fichero que está leyendo otro hilo.
+enum PendingNode {
+    Ready(Node),
+    File(Box<PendingFile>),
+}
+
+struct PendingFile {
+    name: Vec<u8>,
+    metadata: Metadata,
+    stamp: FileStamp,
+    path: Vec<u8>,
+    reply: Receiver<RepoResult<FileRead>>,
+}
+
+struct Archiver<'s, 'k> {
+    shared: &'s Shared<'k>,
+    jobs: SyncSender<FileJob>,
+    uploads: SyncSender<Upload>,
     summary: BackupSummary,
     parent: Option<FilesCache>,
     files: FilesCache,
     /// Segundo en que empezó la copia: un fichero tocado desde entonces podría cambiar otra vez
     /// en ese mismo segundo sin que se note en su sello, así que no se apunta en la caché.
     started: i64,
+}
+
+struct Archived {
+    tree: ObjectId,
+    summary: BackupSummary,
+    files: FilesCache,
 }
 
 pub fn backup(
@@ -142,19 +307,28 @@ pub fn backup(
     let source = source_id(&options.hostname, &absolute_paths);
     let parent = repo.load_files_cache(&source)?;
     let before = repo.stats();
-    let mut archiver = Archiver {
-        repo,
-        summary: BackupSummary::default(),
+    let threads = options
+        .threads
+        .or_else(|| thread::available_parallelism().ok())
+        .map_or(1, NonZeroUsize::get);
+    let chunker = repo.chunker();
+    let seed = repo.chunker_seed();
+    let archived = archive(
+        repo.write_parts(),
+        chunker,
+        seed,
+        threads,
+        &selection,
         parent,
-        files: FilesCache::new(),
-        started: options.time.sec,
-    };
-    let root = Path::new("/");
-    let tree = if selection.selected {
-        archiver.full_dir(root)?
-    } else {
-        archiver.partial_dir(root, &selection)?
-    };
+        options.time.sec,
+    );
+    // Lo subido entra en el índice en memoria también si la copia falló: esos paquetes existen.
+    repo.absorb_written();
+    let Archived {
+        tree,
+        mut summary,
+        files,
+    } = archived?;
     let snapshot = Snapshot::new(
         options.time,
         options.hostname,
@@ -162,40 +336,161 @@ pub fn backup(
         options.tags,
         tree,
     );
-    let id = archiver.repo.save_snapshot(&snapshot)?;
-    archiver
-        .repo
-        .save_files_cache(&source, &id, &archiver.files);
-    let after = archiver.repo.stats();
-    let mut summary = archiver.summary;
+    let id = repo.save_snapshot(&snapshot)?;
+    repo.save_files_cache(&source, &id, &files);
     summary.snapshot = Some(id);
-    summary.written = WriteStats {
-        new_blobs: after.new_blobs - before.new_blobs,
-        new_plain_bytes: after.new_plain_bytes - before.new_plain_bytes,
-        packs: after.packs - before.packs,
-        stored_bytes: after.stored_bytes - before.stored_bytes,
-    };
+    summary.written = repo.stats().since(&before);
     Ok(summary)
 }
 
-impl Archiver<'_> {
+fn archive(
+    parts: WriteParts<'_>,
+    chunker: ChunkerParams,
+    seed: u64,
+    threads: usize,
+    selection: &Selection,
+    parent: Option<FilesCache>,
+    started: i64,
+) -> RepoResult<Archived> {
+    let WriteParts {
+        backend,
+        key,
+        index,
+        packer,
+        uploader,
+    } = parts;
+    let shared = Shared {
+        key,
+        index,
+        chunker,
+        seed,
+        claimed: Mutex::new(HashSet::new()),
+    };
+    // Un trozo en cola por hilo, dos ficheros por hilo y un paquete esperando a subirse: lo
+    // justo para que nadie espere sin que la memoria pase de unos pocos trozos por hilo y un
+    // par de paquetes.
+    let (upload_tx, upload_rx) = sync_channel::<Upload>(threads);
+    let (job_tx, job_rx) = sync_channel::<FileJob>(threads * 2);
+    let (pack_tx, pack_rx) = sync_channel::<FinishedPack>(1);
+    let job_rx = Mutex::new(job_rx);
+    thread::scope(|scope| {
+        let shared = &shared;
+        let job_rx = &job_rx;
+        let uploading = scope.spawn(move || -> RepoResult<()> {
+            for pack in pack_rx {
+                uploader.upload(backend, key, pack)?;
+            }
+            uploader.write_index(backend, key)
+        });
+        let packing = scope.spawn(move || -> RepoResult<()> {
+            let send = |pack| pack_tx.send(pack).map_err(|_| RepoError::PipelineStopped);
+            for upload in upload_rx {
+                if let Some(pack) = packer.add(key, upload.blob, upload.plain_len)? {
+                    send(pack)?;
+                }
+            }
+            packer.close_open(key)?.into_iter().try_for_each(send)
+        });
+        for _ in 0..threads {
+            let uploads = upload_tx.clone();
+            scope.spawn(move || file_worker(shared, uploads, job_rx));
+        }
+        let mut archiver = Archiver {
+            shared,
+            jobs: job_tx,
+            uploads: upload_tx,
+            summary: BackupSummary::default(),
+            parent,
+            files: FilesCache::new(),
+            started,
+        };
+        let root = Path::new("/");
+        let tree = if selection.selected {
+            archiver.full_dir(root)
+        } else {
+            archiver.partial_dir(root, selection)
+        };
+        let Archiver {
+            jobs,
+            uploads,
+            summary,
+            files,
+            ..
+        } = archiver;
+        // Cerrar los canales es lo que deja terminar, en cadena, a los hilos de ficheros, al
+        // que llena paquetes y al que los sube, que escribe el último índice.
+        drop(jobs);
+        drop(uploads);
+        let packed = packing
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let uploaded = uploading
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        // El primer eslabón que falló tiene el error de verdad; los que van detrás solo ven que
+        // se les cerró un canal.
+        uploaded?;
+        packed?;
+        Ok(Archived {
+            tree: tree?,
+            summary,
+            files,
+        })
+    })
+}
+
+impl Archiver<'_, '_> {
     fn warn(&mut self, path: &Path, what: impl std::fmt::Display) {
         self.summary
             .warnings
             .push(format!("{}: {what}", path.display()));
     }
 
-    fn save_tree(&mut self, nodes: Vec<Node>) -> RepoResult<ObjectId> {
+    /// Cierra una carpeta: espera a sus ficheros, en orden, y guarda su árbol.
+    fn finish_dir(&mut self, entries: Vec<PendingNode>) -> RepoResult<ObjectId> {
+        let mut nodes = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match entry {
+                PendingNode::Ready(node) => nodes.push(node),
+                PendingNode::File(file) => nodes.extend(self.resolve(*file)?),
+            }
+        }
         let bytes = Tree::new(nodes)?.to_bytes()?;
-        self.repo.save_blob(BlobType::Tree, &bytes)
+        self.shared.store(&self.uploads, BlobType::Tree, &bytes)
+    }
+
+    fn resolve(&mut self, file: PendingFile) -> RepoResult<Option<Node>> {
+        let read = file
+            .reply
+            .recv()
+            .map_err(|_| RepoError::PipelineStopped)??;
+        match read {
+            FileRead::Done { content, size } => {
+                self.summary.files += 1;
+                self.summary.bytes_read += size;
+                // Si el tamaño leído no es el del sello, el fichero cambió mientras se leía.
+                if size == file.stamp.size {
+                    self.remember(&file.path, file.stamp, &content);
+                }
+                Ok(Some(node_metadata(
+                    file.name,
+                    NodeKind::File { size, content },
+                    &file.metadata,
+                )))
+            }
+            FileRead::Skipped { reason } => {
+                self.warn(Path::new(OsStr::from_bytes(&file.path)), reason);
+                Ok(None)
+            }
+        }
     }
 
     /// Carpeta intermedia de una ruta elegida: solo sus entradas elegidas.
     fn partial_dir(&mut self, path: &Path, selection: &Selection) -> RepoResult<ObjectId> {
-        let mut nodes = Vec::new();
+        let mut entries = Vec::new();
         for (name, child) in &selection.children {
             let child_path = path.join(OsStr::from_bytes(name));
-            let node = if child.selected {
+            let entry = if child.selected {
                 self.entry(&child_path, name.clone())?
             } else {
                 let metadata = fs::symlink_metadata(&child_path)
@@ -207,26 +502,26 @@ impl Archiver<'_> {
                     });
                 }
                 let subtree = self.partial_dir(&child_path, child)?;
-                Some(node_metadata(
+                Some(PendingNode::Ready(node_metadata(
                     name.clone(),
                     NodeKind::Dir { subtree },
                     &metadata,
-                ))
+                )))
             };
-            nodes.extend(node);
+            entries.extend(entry);
         }
-        self.save_tree(nodes)
+        self.finish_dir(entries)
     }
 
     fn full_dir(&mut self, path: &Path) -> RepoResult<ObjectId> {
-        let mut nodes = Vec::new();
+        let mut entries = Vec::new();
         match fs::read_dir(path) {
-            Ok(entries) => {
-                for entry in entries {
+            Ok(listing) => {
+                for entry in listing {
                     match entry {
                         Ok(entry) => {
                             let name = entry.file_name().as_bytes().to_vec();
-                            nodes.extend(self.entry(&entry.path(), name)?);
+                            entries.extend(self.entry(&entry.path(), name)?);
                         }
                         Err(error) => {
                             self.warn(path, format!("could not list the folder: {error}"))
@@ -236,12 +531,12 @@ impl Archiver<'_> {
             }
             Err(error) => self.warn(path, format!("could not list the folder: {error}")),
         }
-        self.save_tree(nodes)
+        self.finish_dir(entries)
     }
 
     /// Una entrada completa. `None` si no se pudo leer o no es de un tipo que se copie; los
     /// errores del repositorio sí cortan la copia.
-    fn entry(&mut self, path: &Path, name: Vec<u8>) -> RepoResult<Option<Node>> {
+    fn entry(&mut self, path: &Path, name: Vec<u8>) -> RepoResult<Option<PendingNode>> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -269,10 +564,7 @@ impl Archiver<'_> {
                 }
             }
         } else if file_type.is_file() {
-            match self.file(path, &metadata)? {
-                Some(kind) => kind,
-                None => return Ok(None),
-            }
+            return self.file(path, name, metadata).map(Some);
         } else {
             self.warn(
                 path,
@@ -280,62 +572,49 @@ impl Archiver<'_> {
             );
             return Ok(None);
         };
-        Ok(Some(node_metadata(name, kind, &metadata)))
+        Ok(Some(PendingNode::Ready(node_metadata(
+            name, kind, &metadata,
+        ))))
     }
 
-    fn file(&mut self, path: &Path, metadata: &Metadata) -> RepoResult<Option<NodeKind>> {
-        let stamp = file_stamp(metadata);
+    /// Un fichero sin cambios sale de la caché al momento; los demás se mandan a leer.
+    fn file(&mut self, path: &Path, name: Vec<u8>, metadata: Metadata) -> RepoResult<PendingNode> {
+        let stamp = file_stamp(&metadata);
         let path_bytes = path.as_os_str().as_bytes();
         if let Some(content) = self.unchanged(path_bytes, &stamp) {
             self.summary.files += 1;
             self.summary.unchanged_files += 1;
             self.summary.bytes_unchanged += stamp.size;
             self.remember(path_bytes, stamp, &content);
-            return Ok(Some(NodeKind::File {
-                size: stamp.size,
-                content,
-            }));
+            return Ok(PendingNode::Ready(node_metadata(
+                name,
+                NodeKind::File {
+                    size: stamp.size,
+                    content,
+                },
+                &metadata,
+            )));
         }
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) => {
-                self.warn(path, format!("could not open: {error}"));
-                return Ok(None);
-            }
-        };
-        let chunks = self.repo.chunker().chunks(
-            file,
-            self.repo.chunker_seed(),
-            path.display().to_string(),
-        )?;
-        let mut content = Vec::new();
-        let mut size = 0u64;
-        for chunk in chunks {
-            match chunk {
-                Ok(chunk) => {
-                    size += chunk.len() as u64;
-                    content.push(self.repo.save_blob(BlobType::Data, &chunk)?);
-                }
-                Err(error) => {
-                    // Los trozos ya guardados quedan sin referencia; los recogerá el prune.
-                    self.warn(path, format!("read failed, file skipped: {error}"));
-                    return Ok(None);
-                }
-            }
-        }
-        self.summary.files += 1;
-        self.summary.bytes_read += size;
-        // Si el tamaño leído no es el del sello, el fichero cambió mientras se leía.
-        if size == stamp.size {
-            self.remember(path_bytes, stamp, &content);
-        }
-        Ok(Some(NodeKind::File { size, content }))
+        let (reply, receiver) = sync_channel(1);
+        self.jobs
+            .send(FileJob {
+                path: path.to_path_buf(),
+                reply,
+            })
+            .map_err(|_| RepoError::PipelineStopped)?;
+        Ok(PendingNode::File(Box::new(PendingFile {
+            name,
+            metadata,
+            stamp,
+            path: path_bytes.to_vec(),
+            reply: receiver,
+        })))
     }
 
     /// Trozos de la copia anterior si el fichero no ha cambiado y todos siguen en el índice.
     fn unchanged(&self, path: &[u8], stamp: &FileStamp) -> Option<Vec<ObjectId>> {
         let content = self.parent.as_ref()?.lookup(path, stamp)?;
-        let index = self.repo.index();
+        let index = self.shared.index;
         content
             .iter()
             .all(|id| index.contains(BlobType::Data, id))

@@ -43,6 +43,11 @@ pub enum RepoError {
     #[error("restore target {} must be a new or empty folder, so nothing is overwritten", path.display())]
     TargetNotEmpty { path: PathBuf },
 
+    /// Un hilo de la copia se quedó sin el otro extremo: el error de verdad es el del hilo que
+    /// se paró, que es el que se devuelve.
+    #[error("the backup stopped: a worker thread ended before finishing its part")]
+    PipelineStopped,
+
     #[error("could not {action} {}: {source}", path.display())]
     Fs {
         action: &'static str,

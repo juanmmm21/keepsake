@@ -88,6 +88,7 @@ impl Setup {
             hostname: "laptop".to_owned(),
             tags: vec![],
             time: started,
+            threads: None,
         };
         let summary = backup(repo, std::slice::from_ref(&self.source), options).unwrap();
         assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
@@ -238,6 +239,7 @@ fn other_paths_and_hosts_do_not_share_a_parent() {
         hostname: "desktop".to_owned(),
         tags: vec![],
         time: later(),
+        threads: None,
     };
     let other_host = backup(&mut repo, std::slice::from_ref(&setup.source), options).unwrap();
     assert_eq!(other_host.unchanged_files, 0);

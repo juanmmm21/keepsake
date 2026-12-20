@@ -192,6 +192,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 hostname,
                 tags: tags.clone(),
                 time: now()?,
+                threads: None,
             };
             let summary =
                 ks_repo::backup(&mut repo, paths, options).map_err(|error| error.to_string())?;
