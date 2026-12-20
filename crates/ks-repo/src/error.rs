@@ -70,6 +70,9 @@ pub enum RepoError {
     #[error("prune stopped without removing anything: {reason}")]
     PruneRefused { reason: String },
 
+    #[error("cannot check the repository: {reason}")]
+    InvalidCheck { reason: String },
+
     #[error("could not start the thread that refreshes the repository lock: {0}")]
     LockThread(std::io::Error),
 

@@ -575,7 +575,7 @@ impl Repository {
         Ok((live, snapshots.len() as u64))
     }
 
-    fn listed_packs(&self) -> RepoResult<HashSet<ObjectId>> {
+    pub(crate) fn listed_packs(&self) -> RepoResult<HashSet<ObjectId>> {
         Ok(self
             .backend()
             .list(ObjectKind::Pack)?

@@ -4,6 +4,7 @@
 pub mod archiver;
 pub mod backend;
 pub mod cache;
+pub mod check;
 pub mod error;
 pub mod exclude;
 pub mod layout;
@@ -26,6 +27,7 @@ pub mod walk;
 pub use archiver::{BackupOptions, BackupSummary, Changes, backup};
 pub use backend::{Backend, BackendError, BackendResult};
 pub use cache::{Cache, source_id};
+pub use check::{CheckOptions, CheckReport, Finding, ReadData};
 pub use error::{RepoError, RepoResult};
 pub use exclude::{CACHEDIR_TAG, Exclusions, ExclusionsBuilder};
 pub use layout::{LayoutError, ObjectKind, ObjectRef};
