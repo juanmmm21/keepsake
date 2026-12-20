@@ -1,5 +1,5 @@
-//! Exclusiones en una copia de verdad: patrones tipo gitignore, carpetas de caché y marcadas,
-//! no cruzar sistemas de ficheros, y que una ruta elegida a mano nunca se deja fuera.
+//! Exclusiones en una copia de verdad sobre carpetas temporales: patrones tipo gitignore,
+//! carpetas de caché y marcadas, y que una ruta elegida a mano nunca se deja fuera.
 
 // Fichero de pruebas: las funciones auxiliares fuera de `#[test]` también pueden abortar.
 #![allow(clippy::unwrap_used)]
@@ -202,38 +202,16 @@ fn a_bad_pattern_is_refused_before_anything_is_read() {
     assert!(error.to_string().contains("{a,b"), "{error}");
 }
 
-/// En Linux, `/dev/shm` suele ser otro sistema de ficheros (tmpfs) dentro de `/dev`: con
-/// `one_file_system` queda como carpeta vacía. Donde no lo es (macOS, algunos contenedores), la
-/// prueba no tiene nada que comprobar.
-#[cfg(target_os = "linux")]
+/// Sin otro montaje dentro, `one_file_system` no deja nada fuera. El caso de otro sistema de
+/// ficheros se prueba en `exclude.rs` sobre la decisión: montar uno de verdad pediría root y
+/// tocar el disco del equipo.
 #[test]
-fn one_file_system_keeps_other_mounts_as_empty_folders() {
-    use std::os::unix::fs::MetadataExt;
-
-    let dev = Path::new("/dev");
-    let shm = dev.join("shm");
-    let (Ok(dev_meta), Ok(shm_meta)) = (fs::metadata(dev), fs::metadata(&shm)) else {
-        return;
-    };
-    if dev_meta.dev() == shm_meta.dev() {
-        return;
-    }
-    let marker = tempfile::Builder::new()
-        .prefix("keepsake-test-")
-        .tempfile_in(&shm);
-    let Ok(marker) = marker else { return };
-
+fn one_file_system_keeps_everything_on_the_same_file_system() {
+    let (_dir, source) = source();
     let mut repo = repository();
-    let summary = run(&mut repo, &[dev.to_path_buf()], |rules| {
+    let summary = run(&mut repo, std::slice::from_ref(&source), |rules| {
         rules.one_file_system(true);
     });
-    let paths = contents(&repo, dev);
-    assert!(paths.contains("shm/"), "{paths:?}");
-    assert!(
-        !paths
-            .iter()
-            .any(|path| path.starts_with("shm/") && path != "shm/")
-    );
-    assert!(summary.excluded >= 1);
-    drop(marker);
+    assert_eq!(summary.excluded, 0);
+    assert_eq!(summary.files, 13);
 }
