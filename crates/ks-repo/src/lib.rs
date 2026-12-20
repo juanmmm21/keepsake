@@ -14,6 +14,7 @@ mod packer;
 pub mod progress;
 pub mod repository;
 pub mod restorer;
+pub mod retention;
 pub mod retry;
 mod runtime;
 pub mod s3;
@@ -34,6 +35,9 @@ pub use packer::WriteStats;
 pub use progress::{BackupProgress, ProgressReport};
 pub use repository::Repository;
 pub use restorer::{RestoreSummary, restore};
+pub use retention::{
+    GroupBy, GroupKey, GroupPlan, KeepReason, RetentionError, RetentionPolicy, Verdict,
+};
 pub use retry::{RetryEvent, RetryNotifier, RetryPolicy, RetryingBackend};
 pub use s3::{S3Backend, S3Config, S3UrlError};
 pub use sftp::{SftpBackend, SftpConfig, SftpUrlError};
