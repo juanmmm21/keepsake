@@ -15,9 +15,10 @@ use clap::{Parser, Subcommand};
 use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Timestamp};
 use ks_repo::{
     Backend, BackupOptions, BackupProgress, BackupSummary, CheckOptions, CheckReport, Exclusions,
-    GroupBy, GroupKey, GroupPlan, LocalBackend, LockKind, PruneOptions, PruneReport, Rate,
-    ReadData, RepoError, RepoLock, Repository, RetentionPolicy, RetryEvent, RetryPolicy,
-    RetryingBackend, S3Backend, S3Config, SftpBackend, SftpConfig, ThrottledBackend,
+    GroupBy, GroupKey, GroupPlan, IndexProblem, LocalBackend, LockKind, PruneOptions, PruneReport,
+    Rate, ReadData, RepairOptions, RepairReport, RepoError, RepoLock, Repository, RetentionPolicy,
+    RetryEvent, RetryPolicy, RetryingBackend, S3Backend, S3Config, SftpBackend, SftpConfig,
+    ThrottledBackend,
 };
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
@@ -214,6 +215,11 @@ enum Command {
         #[command(subcommand)]
         action: key::KeyCommand,
     },
+    /// Fix the repository after damage that `check` reports.
+    Repair {
+        #[command(subcommand)]
+        what: RepairCommand,
+    },
     /// Remove abandoned locks: not refreshed for 30 minutes, or left by a process of this
     /// machine that no longer runs. Abandoned locks are also removed by any command that locks.
     Unlock {
@@ -221,6 +227,23 @@ enum Command {
         /// using the repository.
         #[arg(long)]
         all: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RepairCommand {
+    /// Rebuild the indexes from the packs in the repository. Healthy indexes are kept; every
+    /// pack that none of them names is indexed again, from an old index that still opens or
+    /// from the pack's header (its end only, the data is not downloaded). Unreadable indexes,
+    /// and indexes naming packs that are gone, are removed only after the new ones are written.
+    /// A pack whose header cannot be read is left in place and reported. Exits with 1 then.
+    Index {
+        /// Only show what would be written and removed.
+        #[arg(long)]
+        dry_run: bool,
+        /// Read the header of every pack and replace every index, healthy ones too.
+        #[arg(long)]
+        read_all_packs: bool,
     },
 }
 
@@ -470,6 +493,67 @@ fn check_text(report: &CheckReport) -> Vec<String> {
             format::count(errors, "error")
         )
     });
+    lines
+}
+
+fn repair_text(report: &RepairReport) -> Vec<String> {
+    let (remove, write) = if report.dry_run {
+        ("would remove", "would write")
+    } else {
+        ("removed", "wrote")
+    };
+    let mut lines = Vec::new();
+    for removed in &report.removed_indexes {
+        let why = match &removed.problem {
+            IndexProblem::Unreadable(error) => format!("it cannot be read: {error}"),
+            IndexProblem::MissingPacks(packs) => format!(
+                "it names {} that the repository no longer has (the first, {})",
+                format::count(packs.len() as u64, "pack"),
+                packs.first().map(ToString::to_string).unwrap_or_default()
+            ),
+            IndexProblem::Replaced => "replaced, as asked".to_owned(),
+        };
+        lines.push(format!("{remove} index {}: {why}", removed.id));
+    }
+    for (pack, error) in &report.unreadable_packs {
+        lines.push(format!(
+            "warning: pack {pack} has no readable header: {error}"
+        ));
+    }
+    lines.push(format!(
+        "{} read, {} kept; {} in the repository",
+        match report.indexes {
+            1 => "1 index".to_owned(),
+            n => format!("{n} indexes"),
+        },
+        report.kept_indexes,
+        format::count(report.packs, "pack")
+    ));
+    if report.reindexed_packs > 0 {
+        let indexes = if report.dry_run {
+            report.planned_indexes
+        } else {
+            report.new_indexes.len() as u64
+        };
+        lines.push(format!(
+            "{write} {} for {} and {} ({} read from pack headers)",
+            match indexes {
+                1 => "1 new index".to_owned(),
+                n => format!("{n} new indexes"),
+            },
+            format::count(report.reindexed_packs, "pack"),
+            format::count(report.reindexed_blobs, "blob"),
+            report.headers_read
+        ));
+    }
+    if report.is_clean() {
+        lines.push("nothing to repair".to_owned());
+    } else if !report.unreadable_packs.is_empty() {
+        lines.push(format!(
+            "{} left without an index: run `check --read-data` to see which snapshots lose data",
+            format::count(report.unreadable_packs.len() as u64, "pack")
+        ));
+    }
     lines
 }
 
@@ -1100,6 +1184,38 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
         }
         Command::Key { action } => key::run(&cli, action, &mut out)?,
+        Command::Repair {
+            what:
+                RepairCommand::Index {
+                    dry_run,
+                    read_all_packs,
+                },
+        } => {
+            // Sin cargar índices: un índice dañado es justo lo que se viene a arreglar.
+            let backend = backend(&cli)?;
+            let passphrase = passphrase(&cli, false)?;
+            let mut repo = Repository::open_unindexed(backend, &passphrase)
+                .map_err(|error| error.to_string())?;
+            let held = if *dry_run {
+                None
+            } else {
+                Some(lock(&repo, LockKind::Exclusive)?)
+            };
+            let options = RepairOptions {
+                read_all_packs: *read_all_packs,
+            };
+            let result = repo.repair_index(held.as_ref(), &options);
+            if let Some(held) = held {
+                release(held);
+            }
+            let report = result.map_err(|error| error.to_string())?;
+            for line in repair_text(&report) {
+                writeln!(out, "{line}").map_err(print_error)?;
+            }
+            if !report.unreadable_packs.is_empty() {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         Command::Unlock { all } => {
             let repo = open(&cli)?;
             let removed = repo
