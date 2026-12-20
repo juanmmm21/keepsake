@@ -40,6 +40,9 @@ pub enum RepoError {
     #[error("cannot back up {}: {reason}", path.display())]
     InvalidSource { path: PathBuf, reason: String },
 
+    #[error("invalid exclusion {pattern:?}: {reason}")]
+    InvalidExclude { pattern: String, reason: String },
+
     #[error("restore target {} must be a new or empty folder, so nothing is overwritten", path.display())]
     TargetNotEmpty { path: PathBuf },
 
