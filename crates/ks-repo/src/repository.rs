@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use ks_core::{
     BlobType, ChunkerParams, FilesCache, Index, IndexFile, KdfParams, KeyFile, MasterKey, ObjectId,
@@ -26,7 +27,8 @@ pub(crate) struct WriteParts<'a> {
 }
 
 pub struct Repository {
-    backend: Box<dyn Backend>,
+    /// Compartido con el hilo que renueva el bloqueo (`lock`).
+    backend: Arc<dyn Backend>,
     key: MasterKey,
     config: RepoConfig,
     index: Index,
@@ -42,7 +44,7 @@ pub struct Repository {
 impl Repository {
     fn assemble(backend: Box<dyn Backend>, key: MasterKey, config: RepoConfig) -> Self {
         Self {
-            backend,
+            backend: Arc::from(backend),
             key,
             config,
             index: Index::new(),
@@ -238,6 +240,14 @@ impl Repository {
         if let Err(error) = result {
             self.cache_warnings.push(error.to_string());
         }
+    }
+
+    pub(crate) fn shared_backend(&self) -> Arc<dyn Backend> {
+        self.backend.clone()
+    }
+
+    pub(crate) fn key(&self) -> &MasterKey {
+        &self.key
     }
 
     pub fn location(&self) -> String {
