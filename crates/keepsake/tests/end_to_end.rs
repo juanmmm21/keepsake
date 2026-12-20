@@ -934,3 +934,73 @@ fn prune_marks_first_and_frees_the_space_one_margin_later() {
     let refused = env.keepsake(&[os("prune"), os("--max-unused"), os("101")]);
     assert!(!refused.status.success());
 }
+
+#[test]
+fn check_passes_on_a_healthy_repository_and_fails_on_a_damaged_pack() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("data.bin"), generated(300 * 1024, 21)).unwrap();
+    fs::write(src.join("note.txt"), b"hello").unwrap();
+    env.ok(&[os("init")]);
+    env.ok(&[os("backup"), src.as_os_str()]);
+    let packs = packs_on_disk(Path::new(&env.repo));
+
+    let quick = env.ok(&[os("check")]);
+    assert!(quick.contains("checked 1 snapshot"), "{quick}");
+    assert!(quick.contains("no data read"), "{quick}");
+    assert!(quick.trim_end().ends_with("no errors found"), "{quick}");
+    let full = env.ok(&[os("check"), os("--read-data")]);
+    assert!(full.contains(&format!("{packs} packs read")), "{full}");
+    let sample = env.ok(&[os("check"), os("--read-data=1%")]);
+    assert!(sample.contains("1 pack read"), "{sample}");
+    for bad in ["--read-data=0", "--read-data=101", "--read-data=lots"] {
+        let refused = env.keepsake(&[os("check"), os(bad)]);
+        assert!(!refused.status.success(), "{bad}");
+    }
+
+    // Se rompe un byte del paquete más grande (el de datos): sin bajar datos no se ve; con
+    // --read-data sale con su id y el código de salida es de fallo.
+    let mut biggest: Option<(u64, PathBuf)> = None;
+    for shard in fs::read_dir(Path::new(&env.repo).join("data")).unwrap() {
+        for pack in fs::read_dir(shard.unwrap().path()).unwrap() {
+            let path = pack.unwrap().path();
+            let size = fs::metadata(&path).unwrap().len();
+            if biggest.as_ref().is_none_or(|(best, _)| size > *best) {
+                biggest = Some((size, path));
+            }
+        }
+    }
+    let (_, path) = biggest.unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[100] ^= 0x01;
+    fs::write(&path, bytes).unwrap();
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+
+    env.ok(&[os("check")]);
+    let damaged = env.keepsake(&[os("check"), os("--read-data")]);
+    assert_eq!(damaged.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&damaged.stdout);
+    assert!(
+        stdout.contains(&format!("error: pack {name} is damaged")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("1 error found"), "{stdout}");
+
+    // Sin el paquete, ya se ve sin bajar datos.
+    fs::remove_file(&path).unwrap();
+    let missing = env.keepsake(&[os("check")]);
+    assert_eq!(missing.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&missing.stdout);
+    assert!(
+        stdout.contains(&format!("error: pack {name} is missing")),
+        "{stdout}"
+    );
+    // El bloqueo compartido se soltó al acabar, también con errores.
+    assert_eq!(
+        fs::read_dir(Path::new(&env.repo).join("locks"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
