@@ -22,9 +22,20 @@ const FALLBACK_REGION: &str = "us-east-1";
 
 /// Lo que puede tardar una petición, o cada tramo de una subida o bajada, antes de darla por
 /// perdida (pasajero: se reintenta). Sin esto, un servidor que deja de contestar sin cerrar la
-/// conexión colgaría la copia para siempre. Holgado, como en SFTP: un paquete de 16 MiB va en
-/// una sola petición y por una línea lenta tarda.
+/// conexión colgaría la copia para siempre. Holgado, como en SFTP: con partes de `PART_SIZE`, una
+/// línea de ~45 KiB/s todavía sube cada parte a tiempo.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Tamaño de cada parte en las subidas en varias partes: el mínimo que admite S3 (salvo la
+/// última). Lo que no pasa de aquí (índices, instantáneas, claves) va en un solo `PutObject`; un
+/// paquete de ~16 MiB, en cuatro partes. Partes pequeñas: cada una es una petición corta, que el
+/// tiempo máximo no corta en una línea lenta.
+pub const PART_SIZE: usize = 5 * 1024 * 1024;
+
+/// Partes de un mismo objeto que suben a la vez: con latencia alta, una sola petición en vuelo
+/// deja la línea parada entre parte y parte. Los bytes ya están en memoria (`Buffer` reparte
+/// trozos sin copiarlos), así que no cuesta memoria de más.
+const PARTS_IN_FLIGHT: usize = 3;
 
 /// Dónde está el repositorio. Las credenciales no van aquí: salen del entorno estándar de AWS
 /// (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`...).
@@ -272,12 +283,17 @@ impl Backend for S3Backend {
 
     fn put(&self, object: &ObjectRef, bytes: &[u8]) -> BackendResult<()> {
         // `If-None-Match: *`: el servidor rechaza la subida si la clave ya existe, sin la carrera
-        // de mirar antes. Una subida de S3 es atómica: el objeto aparece entero o no aparece.
+        // de mirar antes. Pasado `PART_SIZE`, `opendal` sube en varias partes y manda la condición
+        // en `CompleteMultipartUpload`. En los dos casos el objeto aparece entero o no aparece: S3
+        // no publica nada hasta completar, y si algo falla `opendal` aborta la subida para que
+        // las partes no se queden guardadas (y facturando).
         let written = self.operator.write_options(
             &object.path(),
             bytes.to_vec(),
             options::WriteOptions {
                 if_not_exists: true,
+                chunk: Some(PART_SIZE),
+                concurrent: PARTS_IN_FLIGHT,
                 ..Default::default()
             },
         );
@@ -285,6 +301,12 @@ impl Backend for S3Backend {
             Ok(_) => Ok(()),
             Err(error) if error.kind() == ErrorKind::ConditionNotMatch => {
                 Err(BackendError::AlreadyExists { object: *object })
+            }
+            // AWS contesta `409 ConditionalRequestConflict` si otra subida condicional de la misma
+            // clave termina a la vez, y pide repetir; al repetir, la clave ya existe y el
+            // reintento compara lo guardado con lo que se quería subir.
+            Err(error) if error.kind() == ErrorKind::Conflict => {
+                Err(self.error(Some(object), error.set_temporary()))
             }
             Err(error) => Err(self.error(Some(object), error)),
         }
@@ -303,19 +325,38 @@ impl Backend for S3Backend {
 /// Lo que vale la pena reintentar: `opendal` marca como temporales los fallos de red, los 5xx y
 /// el 429. Se excluye la carga de credenciales, que también marca así: sin credenciales en el
 /// entorno, insistir medio minuto solo retrasa el mensaje que dice cómo arreglarlo.
+///
+/// En una subida en partes, `opendal` marca como persistente cualquier fallo después de la
+/// primera parte: quiere decir que ese escritor no se puede reanudar, y pisa lo de temporal. Aquí
+/// el reintento repite la subida entera con un escritor nuevo (y `opendal` ya abortó la vieja),
+/// así que esos fallos se vuelven a clasificar por lo que queda: sin respuesta del servidor (red,
+/// tiempo agotado) o con un 5xx, 408, 429 o 499, pasajero; cualquier otra respuesta, no.
 fn is_transient(error: &opendal::Error) -> bool {
-    (error.is_temporary() || error.kind() == ErrorKind::RateLimited)
-        && !error.to_string().contains("credential")
+    if error.to_string().contains("credential") {
+        return false;
+    }
+    if error.is_temporary() || error.kind() == ErrorKind::RateLimited {
+        return true;
+    }
+    error.is_persistent()
+        && error.kind() == ErrorKind::Unexpected
+        && http_status(error)
+            .is_none_or(|status| status >= 500 || matches!(status, 408 | 429 | 499))
+}
+
+/// El código HTTP de la respuesta, si la hubo (`opendal` la guarda en el contexto del error).
+fn http_status(error: &opendal::Error) -> Option<u16> {
+    after(&error.to_string(), "status: ").and_then(|rest| {
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u16>().ok()
+    })
 }
 
 /// Una frase que se entienda en vez del volcado de `opendal` (cabeceras HTTP incluidas), con una
 /// pista de qué mirar en los fallos de siempre: credenciales, bucket y red.
 fn describe(error: &opendal::Error) -> String {
     let full = error.to_string();
-    let status = after(&full, "status: ").and_then(|rest| {
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse::<u16>().ok()
-    });
+    let status = http_status(error);
     let code = after(error.message(), "code: \"")
         .and_then(|rest| rest.split('"').next())
         .filter(|code| !code.is_empty());
@@ -474,6 +515,34 @@ mod tests {
     }
 
     #[test]
+    fn a_multipart_upload_cut_halfway_is_transient() {
+        let response = |status: u16| format!("Parts {{ status: {status}, version: HTTP/1.1 }}");
+        let dropped = opendal::Error::new(ErrorKind::Unexpected, "send http request")
+            .set_source(std::io::Error::other("connection refused"))
+            .set_persistent();
+        let part_timeout = opendal::Error::new(ErrorKind::Unexpected, "write part timeout")
+            .set_temporary()
+            .set_persistent();
+        let busy = opendal::Error::new(ErrorKind::Unexpected, "SlowDown")
+            .with_context("response", response(503))
+            .set_persistent();
+        let denied = opendal::Error::new(ErrorKind::PermissionDenied, "AccessDenied")
+            .with_context("response", response(403))
+            .set_persistent();
+        let rejected = opendal::Error::new(ErrorKind::Unexpected, "EntityTooSmall")
+            .with_context("response", response(400))
+            .set_persistent();
+        let corrupted =
+            opendal::Error::new(ErrorKind::ChecksumMismatch, "BadDigest").set_persistent();
+        assert!(is_transient(&dropped));
+        assert!(is_transient(&part_timeout));
+        assert!(is_transient(&busy));
+        assert!(!is_transient(&denied));
+        assert!(!is_transient(&rejected));
+        assert!(!is_transient(&corrupted));
+    }
+
+    #[test]
     fn rejects_malformed_urls() {
         for (url, expected) in [
             ("https://backup.example.com/b", "scheme"),
@@ -537,6 +606,69 @@ mod tests {
         let stored = backend.get(&object, None).unwrap();
         assert_eq!(stored.len(), 64);
         assert!(stored.iter().all(|byte| *byte == stored[0]));
+    }
+
+    /// Datos distintos en cada parte y entre llamadas, para que una parte cambiada de sitio o
+    /// mezclada entre dos subidas se note.
+    fn multipart_payload(seed: u8) -> Vec<u8> {
+        (0..(2 * PART_SIZE + PART_SIZE / 2) as u32)
+            .map(|n| (n % 251) as u8 ^ seed ^ (n / PART_SIZE as u32) as u8)
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs an S3 server: scripts/s3-test.sh"]
+    fn objects_larger_than_a_part_round_trip() {
+        let backend = test_backend();
+        let object = ObjectRef::Pack(ks_core::ObjectId::of_stored(b"multipart"));
+        let payload = multipart_payload(0);
+        backend.put(&object, &payload).unwrap();
+        assert_eq!(backend.size(&object).unwrap(), payload.len() as u64);
+        assert_eq!(backend.get(&object, None).unwrap(), payload);
+        // Un rango que cruza el límite entre la primera y la segunda parte.
+        let seam = PART_SIZE as u64 - 100..PART_SIZE as u64 + 100;
+        assert_eq!(
+            backend.get(&object, Some(seam.clone())).unwrap(),
+            payload[seam.start as usize..seam.end as usize]
+        );
+        assert!(matches!(
+            backend.put(&object, &multipart_payload(1)),
+            Err(BackendError::AlreadyExists { .. })
+        ));
+        assert_eq!(backend.get(&object, None).unwrap(), payload);
+    }
+
+    /// La condición `If-None-Match: *` va en `CompleteMultipartUpload`: de ocho subidas en partes
+    /// del mismo objeto a la vez, se publica una entera y las demás se abortan (que no queden
+    /// partes huérfanas lo comprueba `scripts/s3-test.sh` al acabar).
+    #[test]
+    #[ignore = "needs an S3 server: scripts/s3-test.sh"]
+    fn concurrent_multipart_puts_of_the_same_object_leave_exactly_one() {
+        let backend = test_backend();
+        let object = ObjectRef::Pack(ks_core::ObjectId::of_stored(b"multipart race"));
+        let payloads: Vec<Vec<u8>> = (0..8u8).map(multipart_payload).collect();
+        let results: Vec<BackendResult<()>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = payloads
+                .iter()
+                .map(|payload| {
+                    let backend = &backend;
+                    scope.spawn(move || backend.put(&object, payload))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let winners: Vec<usize> = results
+            .iter()
+            .enumerate()
+            .filter(|(_, result)| result.is_ok())
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(winners.len(), 1, "{results:?}");
+        assert!(results.iter().all(|result| matches!(
+            result,
+            Ok(()) | Err(BackendError::AlreadyExists { .. } | BackendError::Unavailable { .. })
+        )));
+        assert_eq!(backend.get(&object, None).unwrap(), payloads[winners[0]]);
     }
 
     #[test]
