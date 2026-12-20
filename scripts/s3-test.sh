@@ -73,6 +73,16 @@ export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
 
 cargo test --workspace "$@" -- --ignored s3
 
+# Una subida en partes que falla o pierde la carrera tiene que abortarse: si no, sus partes se
+# quedan en el bucket sin verse en los listados (y, en un servicio de pago, facturando).
+uploads=$(curl -sf --aws-sigv4 "aws:amz:us-east-1:s3" --user "${access_key}:${secret_key}" \
+    "${endpoint}/${bucket}?uploads")
+if grep -q '<Upload>' <<<"$uploads"; then
+    echo "s3-test: multipart uploads were left behind:" >&2
+    echo "$uploads" >&2
+    exit 1
+fi
+
 if ((keep == 1)); then
     echo "server left running as container $name; to reuse it:"
     echo "  export KEEPSAKE_TEST_S3_URL=$KEEPSAKE_TEST_S3_URL"
