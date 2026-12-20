@@ -17,7 +17,7 @@ pub mod snapshot;
 pub mod tree;
 
 pub use blob::{BlobType, EncodedBlob, decode_blob, encode_blob};
-pub use chunker::ChunkerParams;
+pub use chunker::{ChunkError, ChunkerParams};
 pub use config::RepoConfig;
 pub use crypto::MasterKey;
 pub use encoding::StoredObject;
