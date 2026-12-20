@@ -266,7 +266,9 @@ fn backup_and_restore_round_trip() {
     // Segunda copia sin cambios: no se guarda ningún dato. Solo cambian unos bytes de árbol,
     // los de las carpetas padre del temporal, cuya fecha cambia al crear `restore` a su lado.
     let second = env.ok(&[os("backup"), src.as_os_str()]);
-    assert!(second.contains(" B new ("), "{second}");
+    assert!(second.contains("B of new data"), "{second}");
+    // Otro nombre de equipo (el de esta máquina, no `laptop`): no hay copia con la que comparar.
+    assert!(second.contains("no previous backup"), "{second}");
     let snapshots = env.ok(&[os("snapshots")]);
     assert_eq!(snapshots.lines().count(), 2, "{snapshots}");
     assert!(
@@ -336,20 +338,41 @@ fn a_second_backup_reads_only_what_changed() {
     std::thread::sleep(Duration::from_millis(1100));
     env.ok(&[os("init")]);
     let first = env.ok(&[os("backup"), src.as_os_str()]);
-    assert!(first.contains("3 files (0 unchanged)"), "{first}");
+    assert!(first.contains("no previous backup"), "{first}");
+    assert!(
+        first.contains("files:    3 new, 0 changed, 0 unchanged"),
+        "{first}"
+    );
     assert!(env.cache.join("CACHEDIR.TAG").is_file());
 
     let second = env.ok(&[os("backup"), src.as_os_str()]);
-    assert!(second.contains("3 files (3 unchanged)"), "{second}");
-    assert!(second.contains(" 0 B read,"), "{second}");
+    assert!(
+        second.contains("files:    0 new, 0 changed, 3 unchanged"),
+        "{second}"
+    );
+    assert!(
+        second.contains("read:     0 B from 0 files, 3 files not read"),
+        "{second}"
+    );
 
     fs::write(src.join("notes.txt"), b"second version, longer").unwrap();
     let third = env.ok(&[os("backup"), src.as_os_str()]);
-    assert!(third.contains("3 files (2 unchanged)"), "{third}");
-    assert!(third.contains(" 22 B read,"), "{third}");
+    assert!(
+        third.contains("files:    0 new, 1 changed, 2 unchanged"),
+        "{third}"
+    );
+    assert!(
+        third.contains("read:     22 B from 1 file, 2 files not read"),
+        "{third}"
+    );
 
+    // Sin caché se lee todo, pero se sigue comparando con la copia anterior.
     let uncached = env.ok(&[os("--no-cache"), os("backup"), src.as_os_str()]);
-    assert!(uncached.contains("3 files (0 unchanged)"), "{uncached}");
+    assert!(
+        uncached.contains("files:    0 new, 0 changed, 3 unchanged"),
+        "{uncached}"
+    );
+    assert!(uncached.contains("0 files not read"), "{uncached}");
 
     let target = env.root.join("restore");
     env.ok(&[
@@ -360,6 +383,31 @@ fn a_second_backup_reads_only_what_changed() {
     ]);
     let restored = restored_path(&target, &src);
     assert_eq!(snapshot_of(&restored), snapshot_of(&src));
+}
+
+#[test]
+fn the_json_summary_is_one_object_for_scripts() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), b"alpha").unwrap();
+    env.ok(&[os("init")]);
+    let first = env.ok(&[os("backup"), os("--json"), src.as_os_str()]);
+    fs::write(src.join("b.txt"), b"beta").unwrap();
+    let second = env.ok(&[os("backup"), os("--json"), src.as_os_str()]);
+    assert_eq!(second.lines().count(), 1, "{second}");
+    let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+    let second: serde_json::Value = serde_json::from_str(&second).unwrap();
+    assert_eq!(first["parent"], serde_json::Value::Null);
+    assert_eq!(second["parent"], first["snapshot"]);
+    assert_eq!(second["snapshot"].as_str().unwrap().len(), 64);
+    assert_eq!(second["files"]["total"], 2);
+    assert_eq!(second["files"]["new"], 1);
+    assert_eq!(second["files"]["unchanged"], 1);
+    assert_eq!(second["dirs"]["changed"], 1);
+    assert_eq!(second["warnings"], serde_json::json!([]));
+    assert!(second["data_stored"].as_u64().unwrap() > 0);
+    assert!(second["seconds"].as_f64().is_some());
 }
 
 #[test]
@@ -397,7 +445,7 @@ fn exclusions_from_flags_and_files_leave_things_out() {
         os(".nobackup"),
         os("--one-file-system"),
     ]);
-    assert!(summary.contains(", 4 excluded,"), "{summary}");
+    assert!(summary.contains(", 4 excluded"), "{summary}");
     let listing = env.ok(&[os("ls"), os("latest")]);
     for kept in [
         "notes.txt",
