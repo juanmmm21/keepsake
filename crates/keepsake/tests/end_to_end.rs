@@ -858,3 +858,79 @@ fn forget_shows_its_plan_and_removes_only_with_apply() {
     let again = env.ok(&[&[os("forget"), os("--apply")][..], &policy].concat());
     assert!(again.contains("0 snapshots removed"), "{again}");
 }
+
+fn packs_on_disk(repo: &Path) -> usize {
+    fs::read_dir(repo.join("data"))
+        .unwrap()
+        .map(|shard| fs::read_dir(shard.unwrap().path()).unwrap().count())
+        .sum()
+}
+
+#[test]
+fn prune_marks_first_and_frees_the_space_one_margin_later() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("small"), b"stays").unwrap();
+    fs::write(src.join("big"), generated(600 * 1024, 11)).unwrap();
+    let repo = PathBuf::from(&env.repo);
+    env.ok(&[os("init")]);
+    env.ok(&[os("backup"), src.as_os_str()]);
+    fs::remove_file(src.join("big")).unwrap();
+    env.ok(&[os("backup"), src.as_os_str()]);
+    env.ok(&[os("forget"), os("--keep-last"), os("1"), os("--apply")]);
+    let packs = packs_on_disk(&repo);
+
+    let dry = env.ok(&[os("prune"), os("--dry-run")]);
+    assert!(dry.contains("would mark"), "{dry}");
+    assert!(
+        dry.contains("dry run: nothing deleted, marked or written"),
+        "{dry}"
+    );
+    assert!(
+        !repo.join("deletions").exists()
+            || fs::read_dir(repo.join("deletions")).unwrap().count() == 0
+    );
+
+    let marked = env.ok(&[os("prune")]);
+    assert!(marked.contains("checked 1 snapshot"), "{marked}");
+    assert!(marked.contains("marked "), "{marked}");
+    assert!(
+        marked.contains("can be deleted by a prune from"),
+        "{marked}"
+    );
+    assert!(
+        packs_on_disk(&repo) >= packs,
+        "nothing is deleted when marking"
+    );
+
+    // Antes del margen no se borra nada; con margen cero, la pasada siguiente lo remata.
+    let early = env.ok(&[os("prune")]);
+    assert!(
+        !early.contains("deleted 2") && !early.contains("from 1 earlier"),
+        "{early}"
+    );
+    let swept = env.ok(&[os("prune"), os("--margin"), os("0s")]);
+    assert!(swept.starts_with("deleted "), "{swept}");
+    assert!(swept.contains("from 1 earlier prune"), "{swept}");
+    assert!(packs_on_disk(&repo) < packs, "{swept}");
+    assert_eq!(fs::read_dir(repo.join("deletions")).unwrap().count(), 0);
+
+    let target = env.root.join("restore");
+    env.ok(&[
+        os("restore"),
+        os("latest"),
+        os("--target"),
+        target.as_os_str(),
+    ]);
+    assert_eq!(
+        fs::read(restored_path(&target, &src.join("small"))).unwrap(),
+        b"stays"
+    );
+    assert!(!restored_path(&target, &src.join("big")).exists());
+    let idle = env.ok(&[os("prune")]);
+    assert!(idle.contains("nothing new to mark"), "{idle}");
+
+    let refused = env.keepsake(&[os("prune"), os("--max-unused"), os("101")]);
+    assert!(!refused.status.success());
+}
