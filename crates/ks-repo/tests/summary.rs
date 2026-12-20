@@ -110,6 +110,7 @@ impl Setup {
             threads: None,
             exclusions: Exclusions::default(),
             progress,
+            lock: None,
         };
         let summary = backup(
             &mut self.open(),

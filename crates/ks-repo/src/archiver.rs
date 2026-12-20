@@ -30,6 +30,7 @@ use crate::backend::Backend;
 use crate::cache::source_id;
 use crate::error::{RepoError, RepoResult};
 use crate::exclude::Exclusions;
+use crate::lock::LockMonitor;
 use crate::packer::WriteStats;
 use crate::progress::BackupProgress;
 use crate::repository::{Repository, WriteParts, load_tree};
@@ -44,6 +45,9 @@ pub struct BackupOptions {
     pub exclusions: Exclusions,
     /// Contadores para enseñar el progreso mientras dura la copia; `None` si nadie mira.
     pub progress: Option<Arc<BackupProgress>>,
+    /// El bloqueo que protege la copia: se mira antes de cada subida y antes de guardar la
+    /// instantánea, y si se perdió la copia para.
+    pub lock: Option<LockMonitor>,
 }
 
 /// Cuántas entradas son nuevas, cuántas cambiaron y cuántas siguen igual que en la copia
@@ -381,6 +385,7 @@ pub fn backup(
         seed,
         threads,
         &progress,
+        options.lock.as_ref(),
         Walk {
             selection: &selection,
             parent,
@@ -396,6 +401,9 @@ pub fn backup(
         mut summary,
         files,
     } = archived?;
+    if let Some(lock) = &options.lock {
+        lock.check()?;
+    }
     let snapshot = Snapshot::new(
         options.time,
         options.hostname,
@@ -419,6 +427,7 @@ fn archive(
     seed: u64,
     threads: usize,
     progress: &BackupProgress,
+    lock: Option<&LockMonitor>,
     walk: Walk<'_>,
 ) -> RepoResult<Archived> {
     let Walk {
@@ -455,9 +464,15 @@ fn archive(
         let job_rx = &job_rx;
         let uploading = scope.spawn(move || -> RepoResult<()> {
             for pack in pack_rx {
+                if let Some(lock) = lock {
+                    lock.check()?;
+                }
                 let size = pack.bytes.len() as u64;
                 uploader.upload(backend, key, pack)?;
                 progress.uploaded(size);
+            }
+            if let Some(lock) = lock {
+                lock.check()?;
             }
             uploader.write_index(backend, key)
         });

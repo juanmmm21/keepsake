@@ -95,6 +95,7 @@ fn run(
         threads: None,
         exclusions: builder.build().unwrap(),
         progress: None,
+        lock: None,
     };
     backup(repo, paths, options).unwrap()
 }

@@ -260,6 +260,14 @@ pub struct LockMonitor {
     state: Arc<State>,
 }
 
+impl std::fmt::Debug for LockMonitor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockMonitor")
+            .field("lock", &self.state.held().id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LockMonitor {
     /// Error si el bloqueo se perdió o lleva demasiado sin renovarse: hay que parar antes de
     /// escribir nada más.
@@ -886,6 +894,38 @@ pub(crate) mod tests {
             }
             assert!(lock_ids(&*backend).is_empty());
         }
+    }
+
+    #[test]
+    fn a_backup_that_lost_its_lock_saves_no_snapshot() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("file"), b"content").unwrap();
+        let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        let mut repo = repository(backend.clone());
+        let lock = repo.lock_with(LockKind::Shared, HOST, quick()).unwrap();
+        let monitor = lock.monitor();
+        repo.unlock(HOST, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while monitor.check().is_ok() {
+            assert!(Instant::now() < deadline, "the loss was never noticed");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let options = crate::BackupOptions {
+            hostname: HOST.to_owned(),
+            tags: vec![],
+            time: now(),
+            threads: None,
+            exclusions: crate::Exclusions::default(),
+            progress: None,
+            lock: Some(monitor),
+        };
+        let result = crate::backup(&mut repo, &[source.path().to_path_buf()], options);
+        assert!(
+            matches!(result, Err(RepoError::LockLost { .. })),
+            "{result:?}"
+        );
+        assert!(backend.list(ObjectKind::Snapshot).unwrap().is_empty());
+        lock.release().unwrap();
     }
 
     #[test]

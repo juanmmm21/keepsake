@@ -70,6 +70,7 @@ fn options(threads: usize) -> BackupOptions {
         threads: NonZeroUsize::new(threads),
         exclusions: Exclusions::default(),
         progress: None,
+        lock: None,
     }
 }
 

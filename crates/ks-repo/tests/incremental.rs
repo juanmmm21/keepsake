@@ -91,6 +91,7 @@ impl Setup {
             threads: None,
             exclusions: Exclusions::default(),
             progress: None,
+            lock: None,
         };
         let summary = backup(repo, std::slice::from_ref(&self.source), options).unwrap();
         assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
@@ -244,6 +245,7 @@ fn other_paths_and_hosts_do_not_share_a_parent() {
         threads: None,
         exclusions: Exclusions::default(),
         progress: None,
+        lock: None,
     };
     let other_host = backup(&mut repo, std::slice::from_ref(&setup.source), options).unwrap();
     assert_eq!(other_host.cached_files, 0);
