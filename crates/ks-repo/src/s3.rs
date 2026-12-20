@@ -4,7 +4,9 @@
 //! almacenes remotos (`runtime`), para que el resto de keepsake siga siendo síncrono.
 
 use std::ops::Range;
+use std::time::Duration;
 
+use opendal::layers::TimeoutLayer;
 use opendal::{ErrorKind, Operator, blocking, options, services};
 
 use crate::backend::{Backend, BackendError, BackendResult, check_range};
@@ -17,6 +19,12 @@ pub const URL_SCHEME: &str = "s3:";
 /// Región con la que se firma si no se da ninguna ni está en `AWS_REGION`/`AWS_DEFAULT_REGION`:
 /// la que esperan casi todos los servicios compatibles.
 const FALLBACK_REGION: &str = "us-east-1";
+
+/// Lo que puede tardar una petición, o cada tramo de una subida o bajada, antes de darla por
+/// perdida (pasajero: se reintenta). Sin esto, un servidor que deja de contestar sin cerrar la
+/// conexión colgaría la copia para siempre. Holgado, como en SFTP: un paquete de 16 MiB va en
+/// una sola petición y por una línea lenta tarda.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Dónde está el repositorio. Las credenciales no van aquí: salen del entorno estándar de AWS
 /// (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`...).
@@ -138,7 +146,11 @@ impl S3Backend {
             location: location.clone(),
             source: error,
         })?;
-        let operator = Operator::new(builder).map_err(fail)?;
+        let operator = Operator::new(builder).map_err(fail)?.layer(
+            TimeoutLayer::new()
+                .with_timeout(REQUEST_TIMEOUT)
+                .with_io_timeout(REQUEST_TIMEOUT),
+        );
         let operator = {
             let _guard = runtime.enter();
             blocking::Operator::new(operator).map_err(fail)?
@@ -445,8 +457,8 @@ mod tests {
         let busy = opendal::Error::new(ErrorKind::Unexpected, "SlowDown")
             .set_temporary()
             .with_context("response", response(503));
-        let throttled = opendal::Error::new(ErrorKind::RateLimited, "")
-            .with_context("response", response(429));
+        let throttled =
+            opendal::Error::new(ErrorKind::RateLimited, "").with_context("response", response(429));
         let no_credentials = opendal::Error::new(
             ErrorKind::Unexpected,
             "loading credential to sign http request",
