@@ -1004,3 +1004,154 @@ fn check_passes_on_a_healthy_repository_and_fails_on_a_damaged_pack() {
         0
     );
 }
+
+/// Como `Env::keepsake`, pero con otra frase.
+fn with_password(env: &Env, password: &Path, args: &[&OsStr]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_keepsake"))
+        .arg("--repo")
+        .arg(&env.repo)
+        .arg("--password-file")
+        .arg(password)
+        .args(args)
+        .env_remove("KEEPSAKE_REPOSITORY")
+        .env_remove("KEEPSAKE_PASSWORD_FILE")
+        .env("KEEPSAKE_CACHE_DIR", &env.cache)
+        .output()
+        .unwrap()
+}
+
+fn private_file(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn keys_are_added_replaced_exported_and_imported() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("note.txt"), b"keys test").unwrap();
+    env.ok(&[os("init")]);
+    env.ok(&[os("backup"), src.as_os_str()]);
+    let keys_dir = Path::new(&env.repo).join("keys");
+
+    // Otra frase: las dos abren y la lista marca la que se usó.
+    let laptop = env.root.join("laptop");
+    private_file(&laptop, "laptop passphrase\n");
+    let added = env.ok(&[
+        os("key"),
+        os("add"),
+        os("--new-password-file"),
+        laptop.as_os_str(),
+    ]);
+    assert!(added.starts_with("added key "), "{added}");
+    let list = env.ok(&[os("key"), os("list")]);
+    assert_eq!(
+        list.lines().filter(|line| line.starts_with("* ")).count(),
+        1,
+        "{list}"
+    );
+    assert_eq!(
+        list.lines()
+            .filter(|line| line.contains("argon2id 64 MiB, 3 passes"))
+            .count(),
+        2,
+        "{list}"
+    );
+    let as_laptop = |args: &[&OsStr]| with_password(&env, &laptop, args);
+    assert!(as_laptop(&[os("snapshots")]).status.success());
+
+    // La que se está usando no se quita; la otra, sí.
+    let current = list.lines().find(|line| line.starts_with("* ")).unwrap()[2..10].to_owned();
+    let other = list.lines().find(|line| line.starts_with("  ")).unwrap()[2..10].to_owned();
+    let refused = env.keepsake(&[os("key"), os("remove"), os(&current)]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("key passwd"));
+    env.ok(&[os("key"), os("remove"), os(&other)]);
+    assert!(!as_laptop(&[os("snapshots")]).status.success());
+    assert_eq!(fs::read_dir(&keys_dir).unwrap().count(), 1);
+
+    // Cambiar la frase: la vieja deja de abrir y la nueva abre.
+    let renewed = env.root.join("renewed");
+    private_file(&renewed, "renewed passphrase\n");
+    let changed = env.ok(&[
+        os("key"),
+        os("passwd"),
+        os("--new-password-file"),
+        renewed.as_os_str(),
+    ]);
+    assert!(
+        changed.contains(&format!("replaces {current}")),
+        "{changed}"
+    );
+    assert!(!env.keepsake(&[os("snapshots")]).status.success());
+    fs::copy(&renewed, &env.password).unwrap();
+    env.ok(&[os("snapshots")]);
+
+    // Exportar a un fichero privado que no se pisa nunca.
+    let paper = env.root.join("paper");
+    private_file(&paper, "paper passphrase\n");
+    let exported = env.root.join("exported.key");
+    let export = [
+        os("key"),
+        os("export"),
+        os("--output"),
+        exported.as_os_str(),
+        os("--new-password-file"),
+        paper.as_os_str(),
+    ];
+    env.ok(&export);
+    assert_eq!(
+        fs::metadata(&exported).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        fs::read_to_string(&exported)
+            .unwrap()
+            .contains("-----BEGIN KEEPSAKE KEY-----")
+    );
+    assert!(!env.keepsake(&export).status.success());
+    assert_eq!(
+        fs::read_dir(&keys_dir).unwrap().count(),
+        1,
+        "export writes nothing"
+    );
+
+    // Sin ninguna clave en el almacén, la exportada lo devuelve con su frase.
+    for key in fs::read_dir(&keys_dir).unwrap() {
+        fs::remove_file(key.unwrap().path()).unwrap();
+    }
+    assert!(!env.keepsake(&[os("snapshots")]).status.success());
+    let wrong = env.keepsake(&[os("key"), os("import"), exported.as_os_str()]);
+    assert!(!wrong.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr).contains("wrong passphrase for the exported key")
+    );
+    let import = || {
+        let output = with_password(
+            &env,
+            &paper,
+            &[os("key"), os("import"), exported.as_os_str()],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(import().starts_with("imported the key"));
+    assert!(import().starts_with("the key was already there"));
+    fs::copy(&paper, &env.password).unwrap();
+    let restored = env.root.join("restored");
+    env.ok(&[
+        os("restore"),
+        os("latest"),
+        os("--target"),
+        restored.as_os_str(),
+    ]);
+    assert_eq!(
+        fs::read(restored_path(&restored, &src.join("note.txt"))).unwrap(),
+        b"keys test"
+    );
+}
