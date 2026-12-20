@@ -1,0 +1,553 @@
+//! Almacén en un bucket S3 compatible (AWS, Garage, SeaweedFS, Ceph, R2...), con `opendal`.
+//!
+//! `opendal` es asíncrono; aquí se usa su operador bloqueante sobre un runtime de `tokio` propio
+//! del almacén, para que el resto de keepsake siga siendo síncrono (ver `backend`).
+
+use std::ops::Range;
+use std::sync::OnceLock;
+
+use opendal::{ErrorKind, Operator, blocking, options, services};
+use tokio::runtime::Runtime;
+
+use crate::backend::{Backend, BackendError, BackendResult, check_range};
+use crate::layout::{LISTED_DIRS, ObjectKind, ObjectRef};
+
+/// Prefijo de las URL de repositorio en S3: `s3:https://backup.example.com/example-bucket/prefix`.
+pub const URL_SCHEME: &str = "s3:";
+
+/// Región con la que se firma si no se da ninguna ni está en `AWS_REGION`/`AWS_DEFAULT_REGION`:
+/// la que esperan casi todos los servicios compatibles.
+const FALLBACK_REGION: &str = "us-east-1";
+
+/// Hilos del runtime: las llamadas llegan desde los hilos de la copia, que esperan; el runtime
+/// solo mueve la red.
+const RUNTIME_THREADS: usize = 4;
+
+/// Un solo runtime para todo el proceso: `opendal` comparte el cliente HTTP (y sus conexiones)
+/// entre operadores, y una conexión abierta en un runtime que ya se soltó deja de servir.
+static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
+
+fn runtime() -> std::io::Result<&'static Runtime> {
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(RUNTIME_THREADS)
+                .thread_name("keepsake-s3")
+                .enable_all()
+                .build()
+        })
+        .as_ref()
+        .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
+}
+
+/// Dónde está el repositorio. Las credenciales no van aquí: salen del entorno estándar de AWS
+/// (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`...).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3Config {
+    /// Con esquema: `https://backup.example.com` o `http://127.0.0.1:9000`.
+    pub endpoint: String,
+    pub bucket: String,
+    /// Carpeta dentro del bucket, sin barras al principio ni al final; vacía es la raíz.
+    pub prefix: String,
+    /// `None`: la del entorno o, si no hay, `us-east-1`.
+    pub region: Option<String>,
+    /// `https://bucket.endpoint/...` en vez de `https://endpoint/bucket/...` (estilo de ruta, el
+    /// que entienden todos los compatibles).
+    pub virtual_host_style: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum S3UrlError {
+    #[error("{url:?} is not an S3 repository URL: it must start with {URL_SCHEME:?}")]
+    MissingScheme { url: String },
+
+    #[error("{url:?} has no bucket: use s3:https://backup.example.com/example-bucket[/prefix]")]
+    MissingBucket { url: String },
+
+    #[error("{url:?} has an empty path segment")]
+    EmptySegment { url: String },
+
+    #[error("{url:?} must not carry credentials: use AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY")]
+    Credentials { url: String },
+}
+
+impl S3Config {
+    /// Interpreta `s3:[http[s]://]host[:port]/bucket[/prefix]`; sin esquema se entiende https.
+    /// Región y estilo se dan aparte.
+    pub fn from_url(url: &str) -> Result<Self, S3UrlError> {
+        let owned = || url.to_owned();
+        let rest = url
+            .strip_prefix(URL_SCHEME)
+            .ok_or_else(|| S3UrlError::MissingScheme { url: owned() })?;
+        let (scheme, rest) = match rest.split_once("://") {
+            Some((scheme @ ("http" | "https"), rest)) => (scheme, rest),
+            Some(_) => return Err(S3UrlError::MissingScheme { url: owned() }),
+            None => ("https", rest),
+        };
+        let mut segments = rest.trim_end_matches('/').split('/');
+        let host = segments.next().unwrap_or_default();
+        if host.contains('@') {
+            return Err(S3UrlError::Credentials { url: owned() });
+        }
+        let bucket = segments
+            .next()
+            .filter(|bucket| !bucket.is_empty())
+            .ok_or_else(|| S3UrlError::MissingBucket { url: owned() })?;
+        if host.is_empty() {
+            return Err(S3UrlError::EmptySegment { url: owned() });
+        }
+        let prefix: Vec<&str> = segments.collect();
+        if prefix.iter().any(|segment| segment.is_empty()) {
+            return Err(S3UrlError::EmptySegment { url: owned() });
+        }
+        Ok(Self {
+            endpoint: format!("{scheme}://{host}"),
+            bucket: bucket.to_owned(),
+            prefix: prefix.join("/"),
+            region: None,
+            virtual_host_style: false,
+        })
+    }
+
+    /// La URL tal como se escribe, para los mensajes.
+    pub fn url(&self) -> String {
+        let mut url = format!("{URL_SCHEME}{}/{}", self.endpoint, self.bucket);
+        if !self.prefix.is_empty() {
+            url.push('/');
+            url.push_str(&self.prefix);
+        }
+        url
+    }
+}
+
+pub struct S3Backend {
+    operator: blocking::Operator,
+    location: String,
+}
+
+impl std::fmt::Debug for S3Backend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Backend")
+            .field("location", &self.location)
+            .finish_non_exhaustive()
+    }
+}
+
+impl S3Backend {
+    /// Prepara el cliente sin tocar la red: un bucket que no existe o unas credenciales malas
+    /// salen en la primera operación, con la URL en el mensaje.
+    pub fn new(config: &S3Config) -> BackendResult<Self> {
+        let location = config.url();
+        let fail = |source: opendal::Error| BackendError::Io {
+            location: location.clone(),
+            source: std::io::Error::other(describe(&source)),
+        };
+        let mut builder = services::S3::default()
+            .endpoint(&config.endpoint)
+            .bucket(&config.bucket)
+            .root(&format!("/{}", config.prefix))
+            .default_region(FALLBACK_REGION)
+            // Fuera de una máquina de EC2 (lo normal: un PC o un portátil), buscar credenciales
+            // en sus metadatos tarda medio minuto en rendirse cuando no hay ninguna en el entorno.
+            .disable_ec2_metadata();
+        if let Some(region) = &config.region {
+            builder = builder.region(region);
+        }
+        if config.virtual_host_style {
+            builder = builder.enable_virtual_host_style();
+        }
+        let runtime = runtime().map_err(|error| BackendError::Io {
+            location: location.clone(),
+            source: error,
+        })?;
+        let operator = Operator::new(builder).map_err(fail)?;
+        let operator = {
+            let _guard = runtime.enter();
+            blocking::Operator::new(operator).map_err(fail)?
+        };
+        Ok(Self { operator, location })
+    }
+
+    fn error(&self, object: Option<&ObjectRef>, error: opendal::Error) -> BackendError {
+        if let (Some(object), ErrorKind::NotFound) = (object, error.kind()) {
+            return BackendError::NotFound { object: *object };
+        }
+        let location = match object {
+            Some(object) => format!("{}/{object}", self.location),
+            None => self.location.clone(),
+        };
+        BackendError::Io {
+            location,
+            source: std::io::Error::other(describe(&error)),
+        }
+    }
+
+    fn list_dir(&self, dir: &str, recursive: bool) -> BackendResult<Vec<String>> {
+        let entries = self
+            .operator
+            .list_options(
+                &format!("{dir}/"),
+                options::ListOptions {
+                    recursive,
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| self.error(None, error))?;
+        let mut paths: Vec<String> = entries
+            .into_iter()
+            .map(|entry| entry.path().to_owned())
+            // Las «carpetas» que devuelve S3 (prefijos comunes o el propio `dir/`) no son objetos.
+            .filter(|path| !path.ends_with('/'))
+            .collect();
+        paths.sort();
+        Ok(paths)
+    }
+}
+
+impl Backend for S3Backend {
+    fn location(&self) -> String {
+        self.location.clone()
+    }
+
+    fn list(&self, kind: ObjectKind) -> BackendResult<Vec<ObjectRef>> {
+        let Some((dir, _)) = LISTED_DIRS.iter().find(|(_, listed)| *listed == kind) else {
+            return Ok(if self.exists(&ObjectRef::Config)? {
+                vec![ObjectRef::Config]
+            } else {
+                Vec::new()
+            });
+        };
+        self.list_dir(dir, kind == ObjectKind::Pack)?
+            .iter()
+            .map(|path| ObjectRef::parse(path).map_err(BackendError::from))
+            .collect()
+    }
+
+    fn size(&self, object: &ObjectRef) -> BackendResult<u64> {
+        self.operator
+            .stat(&object.path())
+            .map(|metadata| metadata.content_length())
+            .map_err(|error| self.error(Some(object), error))
+    }
+
+    fn get(&self, object: &ObjectRef, range: Option<Range<u64>>) -> BackendResult<Vec<u8>> {
+        let path = object.path();
+        let Some(range) = range else {
+            return self
+                .operator
+                .read(&path)
+                .map(|buffer| buffer.to_vec())
+                .map_err(|error| self.error(Some(object), error));
+        };
+        // S3 no sabe pedir cero bytes y, si el rango se pasa del final, devuelve lo que hay (y
+        // `opendal` lo da como error genérico): en esos casos se mira el tamaño, para que un
+        // objeto truncado salga como tal y nunca pase por bueno.
+        if range.is_empty() {
+            check_range(object, self.size(object)?, &range)?;
+            return Ok(Vec::new());
+        }
+        let wanted = range.end - range.start;
+        let read = self.operator.read_options(
+            &path,
+            options::ReadOptions {
+                range: range.clone().into(),
+                ..Default::default()
+            },
+        );
+        let error = match read {
+            Ok(buffer) if buffer.len() as u64 == wanted => return Ok(buffer.to_vec()),
+            Ok(buffer) => opendal::Error::new(
+                ErrorKind::Unexpected,
+                format!(
+                    "the server returned {} bytes instead of {wanted}",
+                    buffer.len()
+                ),
+            ),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(BackendError::NotFound { object: *object });
+            }
+            Err(error) => error,
+        };
+        check_range(object, self.size(object)?, &range)?;
+        Err(self.error(Some(object), error))
+    }
+
+    fn put(&self, object: &ObjectRef, bytes: &[u8]) -> BackendResult<()> {
+        // `If-None-Match: *`: el servidor rechaza la subida si la clave ya existe, sin la carrera
+        // de mirar antes. Una subida de S3 es atómica: el objeto aparece entero o no aparece.
+        let written = self.operator.write_options(
+            &object.path(),
+            bytes.to_vec(),
+            options::WriteOptions {
+                if_not_exists: true,
+                ..Default::default()
+            },
+        );
+        match written {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::ConditionNotMatch => {
+                Err(BackendError::AlreadyExists { object: *object })
+            }
+            Err(error) => Err(self.error(Some(object), error)),
+        }
+    }
+
+    fn delete(&self, object: &ObjectRef) -> BackendResult<()> {
+        // Borrar en S3 no avisa si la clave no estaba; el contrato sí, para que un prune que
+        // borra lo que ya no existe se note.
+        self.size(object)?;
+        self.operator
+            .delete(&object.path())
+            .map_err(|error| self.error(Some(object), error))
+    }
+}
+
+/// Una frase que se entienda en vez del volcado de `opendal` (cabeceras HTTP incluidas), con una
+/// pista de qué mirar en los fallos de siempre: credenciales, bucket y red.
+fn describe(error: &opendal::Error) -> String {
+    let full = error.to_string();
+    let status = after(&full, "status: ").and_then(|rest| {
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u16>().ok()
+    });
+    let code = after(error.message(), "code: \"")
+        .and_then(|rest| rest.split('"').next())
+        .filter(|code| !code.is_empty());
+    let http = status
+        .map(|status| format!(" (HTTP {status})"))
+        .unwrap_or_default();
+    let mut sources = Vec::new();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        sources.push(cause.to_string());
+        source = cause.source();
+    }
+    let cause = sources.join(": ");
+
+    if full.contains("signing credential") {
+        return "no S3 credentials found: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or \
+                AWS_PROFILE"
+            .to_owned();
+    }
+    if code == Some("NoSuchBucket")
+        || (status == Some(404) && error.kind() == ErrorKind::ConfigInvalid)
+    {
+        return format!("the bucket does not exist{http}");
+    }
+    let denied = matches!(
+        code,
+        Some("AccessDenied" | "InvalidAccessKeyId" | "SignatureDoesNotMatch")
+    ) || matches!(status, Some(401 | 403))
+        || error.kind() == ErrorKind::PermissionDenied;
+    if denied {
+        let code = code.map(|code| format!(", {code}")).unwrap_or_default();
+        return format!("access denied{http}{code}: check the S3 credentials");
+    }
+    if status == Some(400) && code.is_none() {
+        // Una petición HEAD fallida no trae cuerpo: con S3, casi siempre es la firma.
+        return format!(
+            "the server rejected the request{http}: check the S3 credentials and the region"
+        );
+    }
+    if status.is_none() && !cause.is_empty() {
+        return format!("cannot reach the S3 server: {cause}");
+    }
+    let what = code.map_or_else(|| error.kind().to_string(), str::to_owned);
+    let mut text = format!("{what}{http}");
+    let message = error.message().lines().next().unwrap_or_default();
+    if code.is_none() && !message.is_empty() {
+        text.push_str(": ");
+        text.extend(message.chars().take(200));
+    }
+    if !cause.is_empty() {
+        text.push_str(": ");
+        text.push_str(&cause);
+    }
+    text
+}
+
+fn after<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
+    text.find(marker).map(|start| &text[start + marker.len()..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_repository_urls() {
+        let config =
+            S3Config::from_url("s3:https://backup.example.com/example-bucket/hosts/alice/")
+                .unwrap();
+        assert_eq!(config.endpoint, "https://backup.example.com");
+        assert_eq!(config.bucket, "example-bucket");
+        assert_eq!(config.prefix, "hosts/alice");
+        assert_eq!(
+            config.url(),
+            "s3:https://backup.example.com/example-bucket/hosts/alice"
+        );
+
+        let local = S3Config::from_url("s3:http://127.0.0.1:9000/example-bucket").unwrap();
+        assert_eq!(local.endpoint, "http://127.0.0.1:9000");
+        assert_eq!(local.prefix, "");
+        assert_eq!(local.url(), "s3:http://127.0.0.1:9000/example-bucket");
+
+        let bare = S3Config::from_url("s3:backup.example.com/example-bucket").unwrap();
+        assert_eq!(bare.endpoint, "https://backup.example.com");
+    }
+
+    #[test]
+    fn storage_errors_read_as_a_sentence() {
+        let response = |status: u16| format!("Parts {{ status: {status}, version: HTTP/1.1 }}");
+        let cases = [
+            (
+                opendal::Error::new(ErrorKind::Unexpected, "signing http request")
+                    .set_source(std::io::Error::other("failed to load signing credential")),
+                "no S3 credentials",
+            ),
+            (
+                opendal::Error::new(
+                    ErrorKind::ConfigInvalid,
+                    "S3Error { code: \"NoSuchBucket\", message: \"gone\" }",
+                )
+                .with_context("response", response(404)),
+                "the bucket does not exist (HTTP 404)",
+            ),
+            (
+                opendal::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "S3Error { code: \"SignatureDoesNotMatch\", message: \"\" }",
+                )
+                .with_context("response", response(403)),
+                "access denied (HTTP 403), SignatureDoesNotMatch: check the S3 credentials",
+            ),
+            (
+                opendal::Error::new(ErrorKind::Unexpected, "")
+                    .with_context("response", response(400)),
+                "the server rejected the request (HTTP 400)",
+            ),
+            (
+                opendal::Error::new(ErrorKind::Unexpected, "send http request")
+                    .set_source(std::io::Error::other("connection refused")),
+                "cannot reach the S3 server: connection refused",
+            ),
+        ];
+        for (error, expected) in cases {
+            let text = describe(&error);
+            assert!(
+                text.starts_with(expected),
+                "{text:?} should start with {expected:?}"
+            );
+            assert!(!text.contains("headers"), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_urls() {
+        for (url, expected) in [
+            ("https://backup.example.com/b", "scheme"),
+            ("s3:ftp://backup.example.com/b", "scheme"),
+            ("s3:https://backup.example.com", "bucket"),
+            ("s3:https://backup.example.com/", "bucket"),
+            ("s3:https:///example-bucket", "empty"),
+            ("s3:https://backup.example.com/b//p", "empty"),
+            ("s3:https://key:secret@backup.example.com/b", "credentials"),
+        ] {
+            let error = S3Config::from_url(url).unwrap_err();
+            let matches = match expected {
+                "scheme" => matches!(error, S3UrlError::MissingScheme { .. }),
+                "bucket" => matches!(error, S3UrlError::MissingBucket { .. }),
+                "empty" => matches!(error, S3UrlError::EmptySegment { .. }),
+                _ => matches!(error, S3UrlError::Credentials { .. }),
+            };
+            assert!(matches, "{url}: {error}");
+        }
+    }
+
+    /// Contra un servidor de verdad: `scripts/s3-test.sh` lo levanta en Docker, crea el bucket y
+    /// lanza estas pruebas con `KEEPSAKE_TEST_S3_URL` y las credenciales en el entorno.
+    fn test_backend() -> S3Backend {
+        let base = std::env::var("KEEPSAKE_TEST_S3_URL")
+            .expect("KEEPSAKE_TEST_S3_URL (run scripts/s3-test.sh)");
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).unwrap();
+        let prefix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let config = S3Config::from_url(&format!("{base}/test-{prefix}")).unwrap();
+        S3Backend::new(&config).unwrap()
+    }
+
+    #[test]
+    #[ignore = "needs an S3 server: scripts/s3-test.sh"]
+    fn satisfies_the_backend_contract() {
+        crate::backend::contract::run(&test_backend());
+    }
+
+    #[test]
+    #[ignore = "needs an S3 server: scripts/s3-test.sh"]
+    fn concurrent_puts_of_the_same_object_leave_exactly_one() {
+        let backend = test_backend();
+        let object = ObjectRef::Lock(ks_core::ObjectId::of_stored(b"race"));
+        let results: Vec<BackendResult<()>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8u8)
+                .map(|n| {
+                    let backend = &backend;
+                    scope.spawn(move || backend.put(&object, &[n; 64]))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let won = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(won, 1, "{results:?}");
+        assert!(
+            results
+                .iter()
+                .all(|result| matches!(result, Ok(()) | Err(BackendError::AlreadyExists { .. })))
+        );
+        let stored = backend.get(&object, None).unwrap();
+        assert_eq!(stored.len(), 64);
+        assert!(stored.iter().all(|byte| *byte == stored[0]));
+    }
+
+    #[test]
+    #[ignore = "needs an S3 server: scripts/s3-test.sh"]
+    fn a_repository_round_trips_through_the_bucket() {
+        use std::sync::Arc;
+
+        use ks_core::{BlobType, ChunkerParams, KdfParams, Passphrase};
+
+        use crate::Repository;
+
+        let backend = Arc::new(test_backend());
+        let passphrase = Passphrase::new("test passphrase");
+        let fast = KdfParams {
+            memory_kib: 64,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let mut repo = Repository::init(
+            Box::new(backend.clone()),
+            &passphrase,
+            fast,
+            ChunkerParams::default(),
+            1,
+        )
+        .unwrap();
+        let data: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
+        let id = repo.save_blob(BlobType::Data, &data).unwrap();
+        repo.flush().unwrap();
+        drop(repo);
+
+        let reopened = Repository::open(Box::new(backend.clone()), &passphrase).unwrap();
+        assert_eq!(reopened.read_blob(BlobType::Data, &id).unwrap(), data);
+        assert!(matches!(
+            Repository::init(
+                Box::new(backend),
+                &passphrase,
+                fast,
+                ChunkerParams::default(),
+                1
+            ),
+            Err(crate::RepoError::AlreadyInitialized { .. })
+        ));
+    }
+}

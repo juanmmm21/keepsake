@@ -13,6 +13,7 @@ mod packer;
 pub mod progress;
 pub mod repository;
 pub mod restorer;
+pub mod s3;
 pub mod walk;
 
 pub use archiver::{BackupOptions, BackupSummary, Changes, backup};
@@ -27,4 +28,5 @@ pub use packer::WriteStats;
 pub use progress::{BackupProgress, ProgressReport};
 pub use repository::Repository;
 pub use restorer::{RestoreSummary, restore};
+pub use s3::{S3Backend, S3Config, S3UrlError};
 pub use walk::walk;

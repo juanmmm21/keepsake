@@ -14,6 +14,11 @@ ks-core.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
 ignore.workspace = true
+opendal.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+getrandom.workspace = true
 
 [lints]
 workspace = true
