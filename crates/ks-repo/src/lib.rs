@@ -12,6 +12,7 @@ pub mod lock;
 pub mod memory;
 mod packer;
 pub mod progress;
+pub mod prune;
 pub mod repository;
 pub mod restorer;
 pub mod retention;
@@ -33,6 +34,10 @@ pub use lock::{LockKind, LockMonitor, LockPolicy, RepoLock};
 pub use memory::MemoryBackend;
 pub use packer::WriteStats;
 pub use progress::{BackupProgress, ProgressReport};
+pub use prune::{
+    DEFAULT_MARGIN, DEFAULT_MAX_UNUSED, MarkReport, PruneOptions, PruneReport, SweepReport,
+    WaitingDeletion,
+};
 pub use repository::Repository;
 pub use restorer::{RestoreSummary, restore};
 pub use retention::{

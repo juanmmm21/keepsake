@@ -66,6 +66,10 @@ pub enum RepoError {
     #[error("{action} needs an exclusive lock on the repository")]
     NeedsExclusiveLock { action: &'static str },
 
+    /// Algo no cuadra antes de borrar: se para sin tocar nada (ante la duda, no se borra).
+    #[error("prune stopped without removing anything: {reason}")]
+    PruneRefused { reason: String },
+
     #[error("could not start the thread that refreshes the repository lock: {0}")]
     LockThread(std::io::Error),
 
