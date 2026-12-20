@@ -626,7 +626,7 @@ impl Archiver<'_, '_> {
         let Some(device) = device else {
             return self.full_dir(path, own_device);
         };
-        if self.exclusions.one_file_system && own_device != device {
+        if self.exclusions.leaves_out_mount(own_device, device) {
             self.summary.excluded += 1;
             return self.finish_dir(Vec::new());
         }

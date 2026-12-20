@@ -25,7 +25,7 @@ pub struct Exclusions {
     patterns: Gitignore,
     caches: bool,
     markers: Vec<OsString>,
-    pub(crate) one_file_system: bool,
+    one_file_system: bool,
 }
 
 impl Default for Exclusions {
@@ -49,6 +49,12 @@ impl Exclusions {
         self.patterns.matched(path, is_dir).is_ignore()
     }
 
+    /// Si una carpeta del sistema de ficheros `device` se queda vacía por colgar de una ruta
+    /// elegida que está en `reference`.
+    pub fn leaves_out_mount(&self, device: u64, reference: u64) -> bool {
+        self.one_file_system && device != reference
+    }
+
     /// El fichero que marca esta carpeta para no copiar su contenido, si lo hay. La carpeta se
     /// guarda igualmente, con solo ese fichero, para que al restaurar se vea por qué está vacía.
     pub fn marker_in(&self, dir: &Path) -> Option<PathBuf> {
@@ -68,6 +74,12 @@ impl Exclusions {
 /// Una etiqueta de caché solo vale si empieza por la firma: así un fichero con ese nombre por
 /// casualidad no deja una carpeta sin copiar.
 fn is_cache_tag(path: &Path) -> bool {
+    // Solo ficheros normales y sin seguir enlaces: abrir una FIFO se queda esperando a que
+    // alguien escriba en ella, y la copia entera se colgaría ahí.
+    let regular = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
+    if !regular {
+        return false;
+    }
     let Ok(file) = File::open(path) else {
         return false;
     };
@@ -281,6 +293,35 @@ mod tests {
         assert_eq!(rules.marker_in(&signed), Some(signed.join(CACHEDIR_TAG)));
         assert_eq!(rules.marker_in(&unsigned), None);
         assert_eq!(Exclusions::default().marker_in(&signed), None);
+    }
+
+    #[test]
+    fn a_cache_tag_that_is_not_a_regular_file_marks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        fs::create_dir(&fifo).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(fifo.join(CACHEDIR_TAG))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let linked = dir.path().join("linked");
+        fs::create_dir(&linked).unwrap();
+        let real = dir.path().join("real-tag");
+        fs::write(&real, CACHEDIR_SIGNATURE).unwrap();
+        std::os::unix::fs::symlink(&real, linked.join(CACHEDIR_TAG)).unwrap();
+        let rules = Exclusions::builder().exclude_caches(true).build().unwrap();
+        // Con la FIFO, antes esto no volvía nunca.
+        assert_eq!(rules.marker_in(&fifo), None);
+        assert_eq!(rules.marker_in(&linked), None);
+    }
+
+    #[test]
+    fn only_another_device_is_left_out_and_only_when_asked() {
+        let staying = Exclusions::builder().one_file_system(true).build().unwrap();
+        assert!(staying.leaves_out_mount(2, 1));
+        assert!(!staying.leaves_out_mount(1, 1));
+        assert!(!Exclusions::default().leaves_out_mount(2, 1));
     }
 
     #[test]
