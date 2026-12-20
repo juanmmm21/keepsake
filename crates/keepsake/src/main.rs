@@ -13,9 +13,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Timestamp};
 use ks_repo::{
-    Backend, BackupOptions, BackupProgress, BackupSummary, Exclusions, LocalBackend, LockKind,
-    Rate, RepoError, RepoLock, Repository, RetryEvent, RetryPolicy, RetryingBackend, S3Backend,
-    S3Config, SftpBackend, SftpConfig, ThrottledBackend,
+    Backend, BackupOptions, BackupProgress, BackupSummary, Exclusions, GroupBy, GroupKey,
+    GroupPlan, LocalBackend, LockKind, Rate, RepoError, RepoLock, Repository, RetentionPolicy,
+    RetryEvent, RetryPolicy, RetryingBackend, S3Backend, S3Config, SftpBackend, SftpConfig,
+    ThrottledBackend,
 };
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
@@ -135,6 +136,31 @@ enum Command {
         #[arg(long)]
         no_lock: bool,
     },
+    /// Remove snapshots according to a retention policy. Only shows what it would do unless
+    /// --apply is given. Removing a snapshot does not free space: its data stays until a prune.
+    ///
+    /// Snapshots are grouped (by default by host and paths) and, within each group from newest to
+    /// oldest, each --keep-hourly/daily/weekly/monthly/yearly rule keeps the newest snapshot of
+    /// each hour, day, week... until its count runs out, counted in the local time zone (set TZ to
+    /// change it). The newest snapshot of each group always stays.
+    Forget {
+        #[command(flatten)]
+        policy: PolicyArgs,
+        /// Only consider snapshots of this host (can be repeated). Others are left alone.
+        #[arg(long = "host", value_name = "HOST")]
+        hosts: Vec<String>,
+        /// Only consider snapshots with this tag (can be repeated: any of them). Others are left
+        /// alone.
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// What snapshots must share to be counted together: a comma-separated list of host,
+        /// paths and tags, or `none` to count them all as one group.
+        #[arg(long, value_name = "FIELDS", default_value = "host,paths", value_parser = parse_group_by)]
+        group_by: GroupBy,
+        /// Remove the snapshots. Without it, nothing is removed.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Remove abandoned locks: not refreshed for 30 minutes, or left by a process of this
     /// machine that no longer runs. Abandoned locks are also removed by any command that locks.
     Unlock {
@@ -194,6 +220,135 @@ impl ExcludeArgs {
             .build()
             .map_err(|error| error.to_string())
     }
+}
+
+/// Qué instantáneas guardar en `forget`.
+#[derive(Debug, clap::Args)]
+struct PolicyArgs {
+    /// Keep the N newest snapshots.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    keep_last: u32,
+    /// Keep the newest snapshot of each of the last N hours that have one.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    keep_hourly: u32,
+    /// Keep the newest snapshot of each of the last N days that have one.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    keep_daily: u32,
+    /// Keep the newest snapshot of each of the last N weeks (ISO, Monday to Sunday) that have
+    /// one.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    keep_weekly: u32,
+    /// Keep the newest snapshot of each of the last N months that have one.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    keep_monthly: u32,
+    /// Keep the newest snapshot of each of the last N years that have one.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    keep_yearly: u32,
+    /// Keep every snapshot with this tag (can be repeated).
+    #[arg(long, value_name = "TAG")]
+    keep_tag: Vec<String>,
+}
+
+impl PolicyArgs {
+    fn policy(&self) -> RetentionPolicy {
+        RetentionPolicy {
+            last: self.keep_last,
+            hourly: self.keep_hourly,
+            daily: self.keep_daily,
+            weekly: self.keep_weekly,
+            monthly: self.keep_monthly,
+            yearly: self.keep_yearly,
+            tags: self.keep_tag.clone(),
+        }
+    }
+}
+
+fn parse_group_by(text: &str) -> Result<GroupBy, String> {
+    let mut group_by = GroupBy {
+        host: false,
+        paths: false,
+        tags: false,
+    };
+    if text == "none" {
+        return Ok(group_by);
+    }
+    for field in text.split(',').map(str::trim) {
+        match field {
+            "host" => group_by.host = true,
+            "paths" => group_by.paths = true,
+            "tags" => group_by.tags = true,
+            other => {
+                return Err(format!(
+                    "unknown field {other:?}: use host, paths and tags separated by commas, or none"
+                ));
+            }
+        }
+    }
+    Ok(group_by)
+}
+
+fn group_title(key: &GroupKey) -> String {
+    let mut parts = Vec::new();
+    if let Some(host) = &key.hostname {
+        parts.push(format!("host {host}"));
+    }
+    if let Some(paths) = &key.paths {
+        let paths: Vec<_> = paths
+            .iter()
+            .map(|path| String::from_utf8_lossy(path))
+            .collect();
+        parts.push(format!("paths {}", paths.join(" ")));
+    }
+    if let Some(tags) = &key.tags {
+        parts.push(if tags.is_empty() {
+            "no tags".to_owned()
+        } else {
+            format!("tags {}", tags.join(", "))
+        });
+    }
+    if parts.is_empty() {
+        "all snapshots".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// La fecha en la zona en la que se cuentan los periodos, para que se entienda por qué se queda.
+fn local_time(time: Timestamp, zone: &jiff::tz::TimeZone) -> String {
+    match jiff::Timestamp::new(time.sec, 0) {
+        Ok(instant) => instant
+            .to_zoned_datetime(zone.clone())
+            .strftime("%Y-%m-%d %H:%M:%S %:z")
+            .to_string(),
+        Err(_) => format!("{}s since 1970", time.sec),
+    }
+}
+
+fn forget_text(plan: &[GroupPlan], zone: &jiff::tz::TimeZone) -> Vec<String> {
+    let mut lines = Vec::new();
+    for group in plan {
+        lines.push(format!("{}:", group_title(&group.key)));
+        for verdict in &group.verdicts {
+            let reasons: Vec<String> = verdict.reasons.iter().map(ToString::to_string).collect();
+            let tags = if verdict.snapshot.tags.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", verdict.snapshot.tags.join(", "))
+            };
+            lines.push(
+                format!(
+                    "  {}  {}  {}{tags}  {}",
+                    if verdict.keep() { "keep  " } else { "remove" },
+                    &verdict.id.to_hex()[..8],
+                    local_time(verdict.snapshot.time, zone),
+                    reasons.join(", ")
+                )
+                .trim_end()
+                .to_owned(),
+            );
+        }
+    }
+    lines
 }
 
 /// Salida cuando la copia terminó pero se saltó algo (mismo criterio que restic).
@@ -601,6 +756,77 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     "note: owner not restored on {} entries (only root can change it)",
                     summary.ownership_skipped
                 );
+            }
+        }
+        Command::Forget {
+            policy,
+            hosts,
+            tags,
+            group_by,
+            apply,
+        } => {
+            let policy = policy.policy();
+            if policy.is_empty() {
+                return Err(ks_repo::RetentionError::EmptyPolicy.to_string());
+            }
+            let repo = open(&cli)?;
+            // Solo se bloquea si se va a borrar: mirar no estorba a nadie.
+            let held = if *apply {
+                Some(lock(&repo, LockKind::Exclusive)?)
+            } else {
+                None
+            };
+            let chosen: Vec<_> = repo
+                .snapshots()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .filter(|(_, snapshot)| hosts.is_empty() || hosts.contains(&snapshot.hostname))
+                .filter(|(_, snapshot)| {
+                    tags.is_empty() || snapshot.tags.iter().any(|tag| tags.contains(tag))
+                })
+                .collect();
+            let zone = jiff::tz::TimeZone::system();
+            let plan = ks_repo::retention::plan(chosen, &policy, *group_by, &zone)
+                .map_err(|error| error.to_string())?;
+            for line in forget_text(&plan, &zone) {
+                writeln!(out, "{line}").map_err(print_error)?;
+            }
+            let doomed: Vec<_> = plan
+                .iter()
+                .flat_map(|group| &group.verdicts)
+                .filter(|verdict| !verdict.keep())
+                .map(|verdict| verdict.id)
+                .collect();
+            let total: usize = plan.iter().map(|group| group.verdicts.len()).sum();
+            let kept = format::count((total - doomed.len()) as u64, "snapshot");
+            match held {
+                None => {
+                    let hint = if doomed.is_empty() {
+                        ""
+                    } else {
+                        ", add --apply to remove them"
+                    };
+                    writeln!(
+                        out,
+                        "{kept} to keep, {} to remove (dry run, nothing removed{hint})",
+                        doomed.len()
+                    )
+                    .map_err(print_error)?;
+                }
+                Some(held) => {
+                    let mut removed = 0u64;
+                    let result = repo.forget(&doomed, &held, &mut |_| removed += 1);
+                    release(held);
+                    result.map_err(|error| {
+                        format!("{error} (after removing {removed} of {})", doomed.len())
+                    })?;
+                    writeln!(
+                        out,
+                        "{kept} kept, {} removed; their data stays in the repository until a prune",
+                        format::count(removed, "snapshot")
+                    )
+                    .map_err(print_error)?;
+                }
             }
         }
         Command::Unlock { all } => {
