@@ -1,8 +1,8 @@
 //! Índices: qué trozo está en qué paquete. Los ficheros `index/<id>` van cifrados; en memoria se
 //! juntan en un mapa (tipo, id) → ubicación.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -52,9 +52,16 @@ impl BlobLocation {
 
 /// Todos los índices cargados. El mismo contenido puede ser trozo de datos y de árbol a la vez,
 /// así que la clave lleva el tipo.
+///
+/// Los paquetes pendientes de borrar (un prune ya los marcó) se guardan aparte: sirven para leer
+/// mientras existan, pero no para deduplicar. Si una copia nueva se apoyara en ellos, el prune
+/// que los borra tendría que darse cuenta a tiempo; así sube su propia copia del trozo.
 #[derive(Clone, Debug, Default)]
 pub struct Index {
     blobs: HashMap<(BlobType, ObjectId), BlobLocation>,
+    /// Trozos que solo están en paquetes pendientes de borrar; nunca a la vez en `blobs`.
+    doomed_blobs: HashMap<(BlobType, ObjectId), BlobLocation>,
+    doomed_packs: HashSet<ObjectId>,
 }
 
 impl Index {
@@ -62,16 +69,33 @@ impl Index {
         Self::default()
     }
 
+    /// Un índice vacío que tratará estos paquetes como pendientes de borrar.
+    pub fn with_doomed_packs(doomed_packs: HashSet<ObjectId>) -> Self {
+        Self {
+            doomed_packs,
+            ..Self::default()
+        }
+    }
+
     /// Añade los trozos de un paquete. Si un trozo ya estaba en otro (dos copias a la vez lo
-    /// subieron), se queda la primera ubicación: las dos son válidas.
+    /// subieron), se queda la primera ubicación: las dos son válidas. Una ubicación en un
+    /// paquete que no va a borrarse siempre gana a una en uno que sí.
     pub fn insert_pack(&mut self, pack: &ObjectId, entries: &[PackEntry]) {
+        let doomed = self.doomed_packs.contains(pack);
         for entry in entries {
-            if let Entry::Vacant(slot) = self.blobs.entry((entry.blob_type, entry.id)) {
-                slot.insert(BlobLocation {
-                    pack: *pack,
-                    offset: entry.offset,
-                    length: entry.length,
-                });
+            let key = (entry.blob_type, entry.id);
+            let location = BlobLocation {
+                pack: *pack,
+                offset: entry.offset,
+                length: entry.length,
+            };
+            if doomed {
+                if !self.blobs.contains_key(&key) {
+                    self.doomed_blobs.entry(key).or_insert(location);
+                }
+            } else if let Entry::Vacant(slot) = self.blobs.entry(key) {
+                slot.insert(location);
+                self.doomed_blobs.remove(&key);
             }
         }
     }
@@ -82,20 +106,24 @@ impl Index {
         }
     }
 
+    /// Dónde leer un trozo, aunque sea de un paquete pendiente de borrar.
     pub fn get(&self, blob_type: BlobType, id: &ObjectId) -> Option<&BlobLocation> {
-        self.blobs.get(&(blob_type, *id))
+        let key = (blob_type, *id);
+        self.blobs.get(&key).or_else(|| self.doomed_blobs.get(&key))
     }
 
+    /// Si se puede reutilizar el trozo sin volver a subirlo: está en algún paquete que no va a
+    /// borrarse.
     pub fn contains(&self, blob_type: BlobType, id: &ObjectId) -> bool {
         self.blobs.contains_key(&(blob_type, *id))
     }
 
     pub fn len(&self) -> usize {
-        self.blobs.len()
+        self.blobs.len() + self.doomed_blobs.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.blobs.is_empty()
+        self.len() == 0
     }
 }
 
@@ -193,5 +221,31 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn doomed_packs_are_read_but_never_reused() {
+        let key = key();
+        let doomed = pack_with(&key, BlobType::Data, &[b"old", b"both"]);
+        let kept = pack_with(&key, BlobType::Data, &[b"both"]);
+        let mut index = Index::with_doomed_packs(HashSet::from([doomed.id]));
+        index.insert_pack(&doomed.id, &doomed.entries);
+        let old = key.blob_id(b"old");
+        let both = key.blob_id(b"both");
+        assert!(!index.contains(BlobType::Data, &old));
+        assert_eq!(index.get(BlobType::Data, &old).unwrap().pack, doomed.id);
+        assert_eq!(index.get(BlobType::Data, &both).unwrap().pack, doomed.id);
+        // Lo que aparece en un paquete que se queda pasa a ser reutilizable y gana al leer.
+        index.insert_pack(&kept.id, &kept.entries);
+        assert!(index.contains(BlobType::Data, &both));
+        assert_eq!(index.get(BlobType::Data, &both).unwrap().pack, kept.id);
+        assert_eq!(index.len(), 2);
+
+        // En el otro orden, igual.
+        let mut index = Index::with_doomed_packs(HashSet::from([doomed.id]));
+        index.insert_pack(&kept.id, &kept.entries);
+        index.insert_pack(&doomed.id, &doomed.entries);
+        assert_eq!(index.get(BlobType::Data, &both).unwrap().pack, kept.id);
+        assert_eq!(index.len(), 2);
     }
 }
