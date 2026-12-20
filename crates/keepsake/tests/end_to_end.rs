@@ -363,6 +363,71 @@ fn a_second_backup_reads_only_what_changed() {
 }
 
 #[test]
+fn exclusions_from_flags_and_files_leave_things_out() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    for dir in ["src/build", "src/cache", "src/private", "src/keep"] {
+        fs::create_dir_all(env.root.join(dir)).unwrap();
+    }
+    fs::write(src.join("notes.txt"), b"notes").unwrap();
+    fs::write(src.join("scratch.tmp"), b"scratch").unwrap();
+    fs::write(src.join("build/out.bin"), b"artifact").unwrap();
+    fs::write(src.join("cache/blob"), b"cached").unwrap();
+    fs::write(
+        src.join("cache/CACHEDIR.TAG"),
+        b"Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    fs::write(src.join("private/.nobackup"), b"").unwrap();
+    fs::write(src.join("private/secret.txt"), b"secret").unwrap();
+    fs::write(src.join("keep/file.tmp"), b"brought back").unwrap();
+    let list = env.root.join("excludes");
+    fs::write(&list, "# artefactos\nbuild/\n!/**/keep/*.tmp\n").unwrap();
+
+    env.ok(&[os("init")]);
+    let summary = env.ok(&[
+        os("backup"),
+        src.as_os_str(),
+        os("--exclude"),
+        os("*.tmp"),
+        os("--exclude-file"),
+        list.as_os_str(),
+        os("--exclude-caches"),
+        os("--exclude-if-present"),
+        os(".nobackup"),
+        os("--one-file-system"),
+    ]);
+    assert!(summary.contains(", 4 excluded,"), "{summary}");
+    let listing = env.ok(&[os("ls"), os("latest")]);
+    for kept in [
+        "notes.txt",
+        "cache/CACHEDIR.TAG",
+        "private/.nobackup",
+        "keep/file.tmp",
+    ] {
+        assert!(listing.contains(kept), "{kept} missing from {listing}");
+    }
+    for gone in ["scratch.tmp", "out.bin", "cache/blob", "secret.txt"] {
+        assert!(!listing.contains(gone), "{gone} in {listing}");
+    }
+}
+
+#[test]
+fn a_bad_exclude_pattern_fails_before_asking_anything() {
+    let env = Env::new();
+    // Sin repositorio: el patrón se revisa antes de abrirlo y de pedir la frase.
+    let output = env.keepsake(&[
+        os("backup"),
+        env.root.as_os_str(),
+        os("--exclude"),
+        os("{a,b"),
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid exclusion \"{a,b\""), "{stderr}");
+}
+
+#[test]
 fn wrong_passphrase_and_tampered_packs_fail_loudly() {
     let env = Env::new();
     let src = env.root.join("src");
