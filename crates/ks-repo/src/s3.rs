@@ -1,16 +1,15 @@
 //! Almacén en un bucket S3 compatible (AWS, Garage, SeaweedFS, Ceph, R2...), con `opendal`.
 //!
-//! `opendal` es asíncrono; aquí se usa su operador bloqueante sobre un runtime de `tokio` propio
-//! del almacén, para que el resto de keepsake siga siendo síncrono (ver `backend`).
+//! `opendal` es asíncrono; aquí se usa su operador bloqueante sobre el runtime compartido de los
+//! almacenes remotos (`runtime`), para que el resto de keepsake siga siendo síncrono.
 
 use std::ops::Range;
-use std::sync::OnceLock;
 
 use opendal::{ErrorKind, Operator, blocking, options, services};
-use tokio::runtime::Runtime;
 
 use crate::backend::{Backend, BackendError, BackendResult, check_range};
 use crate::layout::{LISTED_DIRS, ObjectKind, ObjectRef};
+use crate::runtime::runtime;
 
 /// Prefijo de las URL de repositorio en S3: `s3:https://backup.example.com/example-bucket/prefix`.
 pub const URL_SCHEME: &str = "s3:";
@@ -18,27 +17,6 @@ pub const URL_SCHEME: &str = "s3:";
 /// Región con la que se firma si no se da ninguna ni está en `AWS_REGION`/`AWS_DEFAULT_REGION`:
 /// la que esperan casi todos los servicios compatibles.
 const FALLBACK_REGION: &str = "us-east-1";
-
-/// Hilos del runtime: las llamadas llegan desde los hilos de la copia, que esperan; el runtime
-/// solo mueve la red.
-const RUNTIME_THREADS: usize = 4;
-
-/// Un solo runtime para todo el proceso: `opendal` comparte el cliente HTTP (y sus conexiones)
-/// entre operadores, y una conexión abierta en un runtime que ya se soltó deja de servir.
-static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
-
-fn runtime() -> std::io::Result<&'static Runtime> {
-    RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(RUNTIME_THREADS)
-                .thread_name("keepsake-s3")
-                .enable_all()
-                .build()
-        })
-        .as_ref()
-        .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
-}
 
 /// Dónde está el repositorio. Las credenciales no van aquí: salen del entorno estándar de AWS
 /// (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`...).
