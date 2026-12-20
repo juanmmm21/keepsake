@@ -13,8 +13,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Timestamp};
 use ks_repo::{
-    Backend, BackupOptions, BackupProgress, BackupSummary, Exclusions, LocalBackend, Repository,
-    S3Backend, S3Config, SftpBackend, SftpConfig,
+    Backend, BackupOptions, BackupProgress, BackupSummary, Exclusions, LocalBackend, Rate,
+    Repository, RetryEvent, RetryPolicy, RetryingBackend, S3Backend, S3Config, SftpBackend,
+    SftpConfig, ThrottledBackend,
 };
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
@@ -47,6 +48,29 @@ struct Cli {
     /// /etc/ssh/ssh_known_hosts. Unknown or changed server keys are always refused.
     #[arg(long, env = "KEEPSAKE_SFTP_KNOWN_HOSTS", global = true)]
     sftp_known_hosts: Option<PathBuf>,
+
+    /// How many times to retry an SFTP or S3 operation that failed for a passing reason (network
+    /// down, timeout, server busy), waiting 1, 2, 4... seconds in between. 0 disables retries.
+    #[arg(long, env = "KEEPSAKE_RETRIES", default_value_t = 5, global = true)]
+    retries: u32,
+
+    /// Upload limit in KiB/s, shared by every thread. 0 or unset means no limit.
+    #[arg(
+        long,
+        env = "KEEPSAKE_LIMIT_UPLOAD",
+        value_name = "KIB_PER_SECOND",
+        global = true
+    )]
+    limit_upload: Option<u64>,
+
+    /// Download limit in KiB/s, shared by every thread. 0 or unset means no limit.
+    #[arg(
+        long,
+        env = "KEEPSAKE_LIMIT_DOWNLOAD",
+        value_name = "KIB_PER_SECOND",
+        global = true
+    )]
+    limit_download: Option<u64>,
 
     /// File holding the passphrase, readable only by its owner. Without it, keepsake asks on
     /// the terminal. The passphrase itself is never accepted as an argument.
@@ -192,31 +216,67 @@ fn passphrase(cli: &Cli, confirm: bool) -> Result<Passphrase, String> {
     }
 }
 
+fn retry_policy(cli: &Cli) -> RetryPolicy {
+    let progress_line = std::io::stderr().is_terminal();
+    RetryPolicy {
+        retries: cli.retries,
+        notify: Some(Arc::new(move |event: &RetryEvent<'_>| {
+            // Borra antes la línea de progreso, que se vuelve a pintar debajo.
+            let clear = if progress_line { live::CLEAR_LINE } else { "" };
+            eprintln!(
+                "{clear}note: {}; retrying in {} (attempt {} of {})",
+                event.error,
+                format::duration(event.delay),
+                event.attempt + 1,
+                event.attempts
+            );
+        })),
+        ..RetryPolicy::default()
+    }
+}
+
 fn backend(cli: &Cli) -> Result<Box<dyn Backend>, String> {
     let repo = cli
         .repo
         .as_ref()
         .ok_or_else(|| "no repository given: use --repo or KEEPSAKE_REPOSITORY".to_owned())?;
+    let policy = retry_policy(cli);
     // Una carpeta local que empiece por «s3:» o «sftp:» se puede dar como ./s3:...
-    match repo.to_str() {
+    let (store, remote): (Box<dyn Backend>, bool) = match repo.to_str() {
         Some(url) if url.starts_with(ks_repo::sftp::URL_SCHEME) => {
             let mut config = SftpConfig::from_url(url).map_err(|error| error.to_string())?;
             config.key = cli.sftp_key.clone();
             config.known_hosts = cli.sftp_known_hosts.clone();
-            Ok(Box::new(
-                SftpBackend::connect(&config).map_err(|error| error.to_string())?,
-            ))
+            // Una copia programada al arrancar el equipo puede llegar antes que la red.
+            let connected = policy
+                .run(|_| SftpBackend::connect(&config))
+                .map_err(|error| error.to_string())?;
+            (Box::new(connected), true)
         }
         Some(url) if url.starts_with(ks_repo::s3::URL_SCHEME) => {
             let mut config = S3Config::from_url(url).map_err(|error| error.to_string())?;
             config.region = cli.s3_region.clone();
             config.virtual_host_style = cli.s3_virtual_host;
-            Ok(Box::new(
-                S3Backend::new(&config).map_err(|error| error.to_string())?,
-            ))
+            (
+                Box::new(S3Backend::new(&config).map_err(|error| error.to_string())?),
+                true,
+            )
         }
-        _ => Ok(Box::new(LocalBackend::new(repo))),
-    }
+        _ => (Box::new(LocalBackend::new(repo)), false),
+    };
+    let kib = |limit: Option<u64>| Rate::new(limit.unwrap_or(0).saturating_mul(1024));
+    let (upload, download) = (kib(cli.limit_upload), kib(cli.limit_download));
+    let store: Box<dyn Backend> = if upload.is_some() || download.is_some() {
+        Box::new(ThrottledBackend::new(store, upload, download))
+    } else {
+        store
+    };
+    // Los fallos de un disco local no se arreglan esperando: solo se reintenta en remoto.
+    Ok(if remote && policy.retries > 0 {
+        Box::new(RetryingBackend::new(store, policy))
+    } else {
+        store
+    })
 }
 
 fn default_cache_root() -> Option<PathBuf> {

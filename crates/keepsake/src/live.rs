@@ -15,7 +15,7 @@ const REFRESH: Duration = Duration::from_millis(250);
 /// Ancho si la terminal no lo dice en `COLUMNS` (casi nunca se exporta).
 const DEFAULT_WIDTH: usize = 80;
 /// Borra la línea entera y vuelve al principio.
-const CLEAR_LINE: &str = "\r\x1b[2K";
+pub const CLEAR_LINE: &str = "\r\x1b[2K";
 
 pub struct Live {
     stop: Sender<()>,

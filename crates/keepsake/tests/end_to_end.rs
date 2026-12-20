@@ -664,3 +664,43 @@ fn dir_size(path: &Path) -> u64 {
     }
     total
 }
+
+#[test]
+fn the_upload_limit_paces_a_backup() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir(&src).unwrap();
+    // Aleatorio: no se comprime, así que se suben unos 4 MiB.
+    fs::write(src.join("random.bin"), generated(4 << 20, 7)).unwrap();
+    env.ok(&[os("init")]);
+    let summary = env.ok(&[
+        os("--limit-upload"),
+        os("4096"),
+        os("--limit-download"),
+        os("4096"),
+        os("backup"),
+        os("--json"),
+        src.as_os_str(),
+    ]);
+    let summary: serde_json::Value = serde_json::from_str(&summary).unwrap();
+    let stored = summary["data_stored"].as_u64().unwrap();
+    assert!(stored >= 4 << 20, "{summary}");
+    // A 4 MiB/s, 4 MiB no se suben en menos de un segundo (con algo de margen por los
+    // índices y la instantánea, que también cuentan).
+    let seconds = summary["seconds"].as_f64().unwrap();
+    assert!(seconds >= 0.95, "the backup took only {seconds} s");
+
+    let target = env.root.join("restored");
+    env.ok(&[
+        os("--limit-download"),
+        os("8192"),
+        os("restore"),
+        os("latest"),
+        os("--target"),
+        target.as_os_str(),
+    ]);
+    assert_eq!(
+        fs::read(restored_path(&target, &src.join("random.bin"))).unwrap(),
+        generated(4 << 20, 7)
+    );
+}
