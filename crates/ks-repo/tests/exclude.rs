@@ -94,6 +94,7 @@ fn run(
         time: Timestamp { sec: 1, nsec: 0 },
         threads: None,
         exclusions: builder.build().unwrap(),
+        progress: None,
     };
     backup(repo, paths, options).unwrap()
 }

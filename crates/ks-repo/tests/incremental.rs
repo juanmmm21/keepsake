@@ -90,6 +90,7 @@ impl Setup {
             time: started,
             threads: None,
             exclusions: Exclusions::default(),
+            progress: None,
         };
         let summary = backup(repo, std::slice::from_ref(&self.source), options).unwrap();
         assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
@@ -138,16 +139,16 @@ fn unchanged_files_are_not_read_again() {
     let mut repo = setup.open();
     let first = setup.backup(&mut repo);
     assert_eq!(first.files, 3);
-    assert_eq!(first.unchanged_files, 0);
+    assert_eq!(first.cached_files, 0);
     assert_eq!(first.bytes_read, 200_010);
     drop(repo);
 
     let mut repo = setup.open();
     let second = setup.backup(&mut repo);
     assert_eq!(second.files, 3);
-    assert_eq!(second.unchanged_files, 3);
+    assert_eq!(second.cached_files, 3);
     assert_eq!(second.bytes_read, 0);
-    assert_eq!(second.bytes_unchanged, 200_010);
+    assert_eq!(second.bytes_cached, 200_010);
     // Sin datos nuevos; solo puede cambiar algún árbol de las carpetas padre (su fecha cambia
     // cuando otras pruebas crean carpetas temporales al lado).
     assert!(second.written.new_plain_bytes < 1024);
@@ -175,7 +176,7 @@ fn a_change_that_keeps_size_and_mtime_is_still_read() {
         .unwrap();
 
     let second = setup.backup(&mut repo);
-    assert_eq!(second.unchanged_files, 2);
+    assert_eq!(second.cached_files, 2);
     assert_eq!(second.bytes_read, 10);
     assert_eq!(setup.restored(&repo, "nested/small"), b"SMALL FILE");
 }
@@ -193,7 +194,7 @@ fn files_touched_during_the_backup_second_are_not_cached() {
         },
     );
     let second = setup.backup(&mut repo);
-    assert_eq!(second.unchanged_files, 0);
+    assert_eq!(second.cached_files, 0);
     assert_eq!(second.bytes_read, 200_010);
 }
 
@@ -207,7 +208,7 @@ fn a_cache_whose_snapshot_is_gone_is_not_trusted() {
         .delete(&ObjectRef::Snapshot(first.snapshot.unwrap()))
         .unwrap();
     let second = setup.backup(&mut repo);
-    assert_eq!(second.unchanged_files, 0);
+    assert_eq!(second.cached_files, 0);
     assert_eq!(second.bytes_read, 200_010);
 }
 
@@ -223,12 +224,12 @@ fn a_damaged_files_cache_is_discarded_with_a_warning() {
     fs::write(&files[0], bytes).unwrap();
 
     let second = setup.backup(&mut repo);
-    assert_eq!(second.unchanged_files, 0);
+    assert_eq!(second.cached_files, 0);
     let warnings = repo.take_cache_warnings();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("files cache"));
     // La copia nueva deja una caché buena otra vez.
-    assert_eq!(setup.backup(&mut repo).unchanged_files, 3);
+    assert_eq!(setup.backup(&mut repo).cached_files, 3);
 }
 
 #[test]
@@ -242,9 +243,10 @@ fn other_paths_and_hosts_do_not_share_a_parent() {
         time: later(),
         threads: None,
         exclusions: Exclusions::default(),
+        progress: None,
     };
     let other_host = backup(&mut repo, std::slice::from_ref(&setup.source), options).unwrap();
-    assert_eq!(other_host.unchanged_files, 0);
+    assert_eq!(other_host.cached_files, 0);
     assert_eq!(cached_files(&setup.cache).len(), 2);
 }
 
@@ -287,7 +289,7 @@ fn without_a_cache_everything_is_read_every_time() {
     let mut repo = Repository::open(Box::new(setup.backend.clone()), &passphrase()).unwrap();
     setup.backup(&mut repo);
     let second = setup.backup(&mut repo);
-    assert_eq!(second.unchanged_files, 0);
+    assert_eq!(second.cached_files, 0);
     assert!(repo.cache().is_none());
     assert!(!setup.cache.exists());
 }

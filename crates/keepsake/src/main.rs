@@ -261,6 +261,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 time: now()?,
                 threads: *threads,
                 exclusions,
+                progress: None,
             };
             let summary =
                 ks_repo::backup(&mut repo, paths, options).map_err(|error| error.to_string())?;
@@ -274,7 +275,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 "snapshot {} saved: {} files ({} unchanged), {} folders, {} links, {} excluded, {} read, {} new ({} stored in {} packs)",
                 &snapshot[..snapshot.len().min(8)],
                 summary.files,
-                summary.unchanged_files,
+                summary.cached_files,
                 summary.dirs,
                 summary.symlinks,
                 summary.excluded,

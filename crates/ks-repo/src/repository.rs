@@ -336,19 +336,52 @@ impl Repository {
     }
 
     pub fn read_blob(&self, blob_type: BlobType, id: &ObjectId) -> RepoResult<Vec<u8>> {
-        let location = self
-            .index
-            .get(blob_type, id)
-            .ok_or(RepoError::MissingBlob { blob_type, id: *id })?;
-        let bytes = self
-            .backend
-            .get(&ObjectRef::Pack(location.pack), Some(location.range()))?;
-        Ok(decode_blob(&self.key, blob_type, id, &bytes)?)
+        read_blob(self.backend.as_ref(), &self.key, &self.index, blob_type, id)
     }
 
     pub fn load_tree(&self, id: &ObjectId) -> RepoResult<Tree> {
-        let bytes = self.read_blob(BlobType::Tree, id)?;
-        Ok(Tree::from_bytes(id, &bytes)?)
+        load_tree(self.backend.as_ref(), &self.key, &self.index, id)
+    }
+
+    /// La última instantánea del mismo equipo con las mismas rutas (en cualquier orden): la
+    /// copia con la que se compara una nueva. Una instantánea que no se puede abrir no corta
+    /// nada, solo queda fuera de la búsqueda y se cuenta en `unreadable`.
+    pub fn find_parent(
+        &self,
+        hostname: &str,
+        paths: &[Vec<u8>],
+        unreadable: &mut Vec<String>,
+    ) -> RepoResult<Option<(ObjectId, Snapshot)>> {
+        let mut wanted = paths.to_vec();
+        wanted.sort();
+        let mut parent: Option<(ObjectId, Snapshot)> = None;
+        for object in self.backend.list(ObjectKind::Snapshot)? {
+            let Some(id) = object.id() else { continue };
+            let opened = self
+                .backend
+                .get(&object, None)
+                .map_err(RepoError::from)
+                .and_then(|bytes| Ok(Snapshot::open(&self.key, &id, &bytes)?));
+            let snapshot = match opened {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    unreadable.push(error.to_string());
+                    continue;
+                }
+            };
+            let mut paths: Vec<Vec<u8>> = snapshot.paths.iter().map(|p| p.to_vec()).collect();
+            paths.sort();
+            if snapshot.hostname != hostname || paths != wanted {
+                continue;
+            }
+            let newer = parent
+                .as_ref()
+                .is_none_or(|(best_id, best)| (snapshot.time, id) > (best.time, *best_id));
+            if newer {
+                parent = Some((id, snapshot));
+            }
+        }
+        Ok(parent)
     }
 
     /// Todas las instantáneas, de la más antigua a la más reciente.
@@ -383,6 +416,32 @@ impl Repository {
         }
         Ok(first)
     }
+}
+
+/// Lee un trozo con las piezas sueltas del repositorio, para quien las tiene prestadas por
+/// separado (la copia en marcha).
+pub(crate) fn read_blob(
+    backend: &dyn Backend,
+    key: &MasterKey,
+    index: &Index,
+    blob_type: BlobType,
+    id: &ObjectId,
+) -> RepoResult<Vec<u8>> {
+    let location = index
+        .get(blob_type, id)
+        .ok_or(RepoError::MissingBlob { blob_type, id: *id })?;
+    let bytes = backend.get(&ObjectRef::Pack(location.pack), Some(location.range()))?;
+    Ok(decode_blob(key, blob_type, id, &bytes)?)
+}
+
+pub(crate) fn load_tree(
+    backend: &dyn Backend,
+    key: &MasterKey,
+    index: &Index,
+    id: &ObjectId,
+) -> RepoResult<Tree> {
+    let bytes = read_blob(backend, key, index, BlobType::Tree, id)?;
+    Ok(Tree::from_bytes(id, &bytes)?)
 }
 
 #[cfg(test)]

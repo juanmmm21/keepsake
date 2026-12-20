@@ -69,6 +69,7 @@ fn options(threads: usize) -> BackupOptions {
         time: Timestamp { sec: 1, nsec: 0 },
         threads: NonZeroUsize::new(threads),
         exclusions: Exclusions::default(),
+        progress: None,
     }
 }
 
