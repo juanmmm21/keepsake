@@ -37,3 +37,12 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# Cifrado, compresión y hash optimizados también en debug: sin esto, las pruebas que mueven
+# decenas de MiB tardan diez veces más. `ks-core` entra porque el cifrado es genérico y se
+# instancia allí; el resto del código propio sigue sin optimizar, para depurarlo.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.ks-core]
+opt-level = 2
