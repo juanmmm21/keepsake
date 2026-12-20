@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ks_core::{ChunkerParams, KdfParams, Passphrase, Timestamp};
 use ks_repo::{
-    Backend, BackendError, BackendResult, BackupOptions, BackupSummary, MemoryBackend, ObjectKind,
-    ObjectRef, RepoError, Repository, backup, restore,
+    Backend, BackendError, BackendResult, BackupOptions, BackupSummary, Exclusions, MemoryBackend,
+    ObjectKind, ObjectRef, RepoError, Repository, backup, restore,
 };
 
 const FAST: KdfParams = KdfParams {
@@ -68,6 +68,7 @@ fn options(threads: usize) -> BackupOptions {
         tags: vec![],
         time: Timestamp { sec: 1, nsec: 0 },
         threads: NonZeroUsize::new(threads),
+        exclusions: Exclusions::default(),
     }
 }
 

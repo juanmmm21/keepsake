@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ks_core::{ChunkerParams, KdfParams, Passphrase, Timestamp};
 use ks_repo::{
-    Backend, BackupOptions, BackupSummary, MemoryBackend, ObjectKind, ObjectRef, Repository,
-    backup, restore,
+    Backend, BackupOptions, BackupSummary, Exclusions, MemoryBackend, ObjectKind, ObjectRef,
+    Repository, backup, restore,
 };
 
 const FAST: KdfParams = KdfParams {
@@ -89,6 +89,7 @@ impl Setup {
             tags: vec![],
             time: started,
             threads: None,
+            exclusions: Exclusions::default(),
         };
         let summary = backup(repo, std::slice::from_ref(&self.source), options).unwrap();
         assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
@@ -240,6 +241,7 @@ fn other_paths_and_hosts_do_not_share_a_parent() {
         tags: vec![],
         time: later(),
         threads: None,
+        exclusions: Exclusions::default(),
     };
     let other_host = backup(&mut repo, std::slice::from_ref(&setup.source), options).unwrap();
     assert_eq!(other_host.unchanged_files, 0);

@@ -28,16 +28,18 @@ use ks_core::{
 
 use crate::cache::source_id;
 use crate::error::{RepoError, RepoResult};
+use crate::exclude::Exclusions;
 use crate::packer::WriteStats;
 use crate::repository::{Repository, WriteParts};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct BackupOptions {
     pub hostname: String,
     pub tags: Vec<String>,
     pub time: Timestamp,
     /// Hilos que leen, trocean, comprimen y cifran ficheros; `None` pone uno por núcleo.
     pub threads: Option<NonZeroUsize>,
+    pub exclusions: Exclusions,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,6 +50,9 @@ pub struct BackupSummary {
     pub unchanged_files: u64,
     pub dirs: u64,
     pub symlinks: u64,
+    /// Entradas que dejaron fuera las exclusiones. Una carpeta marcada o de otro sistema de
+    /// ficheros cuenta una vez, sin lo que tenga dentro.
+    pub excluded: u64,
     pub bytes_read: u64,
     /// Bytes de los ficheros sin cambios, que no hizo falta leer.
     pub bytes_unchanged: u64,
@@ -290,6 +295,15 @@ struct Archiver<'s, 'k> {
     /// Segundo en que empezó la copia: un fichero tocado desde entonces podría cambiar otra vez
     /// en ese mismo segundo sin que se note en su sello, así que no se apunta en la caché.
     started: i64,
+    exclusions: &'s Exclusions,
+}
+
+/// Lo que necesita el recorrido: qué copiar, qué dejar fuera y la copia anterior.
+struct Walk<'a> {
+    selection: &'a Selection,
+    parent: Option<FilesCache>,
+    started: i64,
+    exclusions: &'a Exclusions,
 }
 
 struct Archived {
@@ -318,9 +332,12 @@ pub fn backup(
         chunker,
         seed,
         threads,
-        &selection,
-        parent,
-        options.time.sec,
+        Walk {
+            selection: &selection,
+            parent,
+            started: options.time.sec,
+            exclusions: &options.exclusions,
+        },
     );
     // Lo subido entra en el índice en memoria también si la copia falló: esos paquetes existen.
     repo.absorb_written();
@@ -348,10 +365,14 @@ fn archive(
     chunker: ChunkerParams,
     seed: u64,
     threads: usize,
-    selection: &Selection,
-    parent: Option<FilesCache>,
-    started: i64,
+    walk: Walk<'_>,
 ) -> RepoResult<Archived> {
+    let Walk {
+        selection,
+        parent,
+        started,
+        exclusions,
+    } = walk;
     let WriteParts {
         backend,
         key,
@@ -403,10 +424,13 @@ fn archive(
             parent,
             files: FilesCache::new(),
             started,
+            exclusions,
         };
         let root = Path::new("/");
         let tree = if selection.selected {
-            archiver.full_dir(root)
+            fs::symlink_metadata(root)
+                .map_err(|error| RepoError::fs("read", root, error))
+                .and_then(|metadata| archiver.full_dir(root, metadata.dev()))
         } else {
             archiver.partial_dir(root, selection)
         };
@@ -491,7 +515,7 @@ impl Archiver<'_, '_> {
         for (name, child) in &selection.children {
             let child_path = path.join(OsStr::from_bytes(name));
             let entry = if child.selected {
-                self.entry(&child_path, name.clone())?
+                self.entry(&child_path, name.clone(), None)?
             } else {
                 let metadata = fs::symlink_metadata(&child_path)
                     .map_err(|error| RepoError::fs("read", &child_path, error))?;
@@ -513,7 +537,8 @@ impl Archiver<'_, '_> {
         self.finish_dir(entries)
     }
 
-    fn full_dir(&mut self, path: &Path) -> RepoResult<ObjectId> {
+    /// Carpeta entera. `device` es el sistema de ficheros de la ruta elegida de la que cuelga.
+    fn full_dir(&mut self, path: &Path, device: u64) -> RepoResult<ObjectId> {
         let mut entries = Vec::new();
         match fs::read_dir(path) {
             Ok(listing) => {
@@ -521,7 +546,7 @@ impl Archiver<'_, '_> {
                     match entry {
                         Ok(entry) => {
                             let name = entry.file_name().as_bytes().to_vec();
-                            entries.extend(self.entry(&entry.path(), name)?);
+                            entries.extend(self.entry(&entry.path(), name, Some(device))?);
                         }
                         Err(error) => {
                             self.warn(path, format!("could not list the folder: {error}"))
@@ -534,9 +559,17 @@ impl Archiver<'_, '_> {
         self.finish_dir(entries)
     }
 
-    /// Una entrada completa. `None` si no se pudo leer o no es de un tipo que se copie; los
-    /// errores del repositorio sí cortan la copia.
-    fn entry(&mut self, path: &Path, name: Vec<u8>) -> RepoResult<Option<PendingNode>> {
+    /// Una entrada completa. `None` si no se pudo leer, la dejan fuera las exclusiones o no es
+    /// de un tipo que se copie; los errores del repositorio sí cortan la copia.
+    ///
+    /// `device` es el de la ruta elegida de la que cuelga; `None` si es una ruta elegida, que
+    /// nunca se excluye y marca su propio sistema de ficheros.
+    fn entry(
+        &mut self,
+        path: &Path,
+        name: Vec<u8>,
+        device: Option<u64>,
+    ) -> RepoResult<Option<PendingNode>> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -545,10 +578,14 @@ impl Archiver<'_, '_> {
             }
         };
         let file_type = metadata.file_type();
+        if device.is_some() && self.exclusions.excludes_path(path, file_type.is_dir()) {
+            self.summary.excluded += 1;
+            return Ok(None);
+        }
         let kind = if file_type.is_dir() {
             self.summary.dirs += 1;
             NodeKind::Dir {
-                subtree: self.full_dir(path)?,
+                subtree: self.dir_contents(path, &metadata, device)?,
             }
         } else if file_type.is_symlink() {
             match fs::read_link(path) {
@@ -575,6 +612,34 @@ impl Archiver<'_, '_> {
         Ok(Some(PendingNode::Ready(node_metadata(
             name, kind, &metadata,
         ))))
+    }
+
+    /// El árbol de una carpeta: entera, vacía si es de otro sistema de ficheros y no se cruzan
+    /// (como restic, queda el punto de montaje), o con solo su marca si está marcada.
+    fn dir_contents(
+        &mut self,
+        path: &Path,
+        metadata: &Metadata,
+        device: Option<u64>,
+    ) -> RepoResult<ObjectId> {
+        let own_device = metadata.dev();
+        let Some(device) = device else {
+            return self.full_dir(path, own_device);
+        };
+        if self.exclusions.one_file_system && own_device != device {
+            self.summary.excluded += 1;
+            return self.finish_dir(Vec::new());
+        }
+        if let Some(marker) = self.exclusions.marker_in(path) {
+            self.summary.excluded += 1;
+            let name = marker
+                .file_name()
+                .map(|name| name.as_bytes().to_vec())
+                .unwrap_or_default();
+            let entries = self.entry(&marker, name, Some(device))?;
+            return self.finish_dir(entries.into_iter().collect());
+        }
+        self.full_dir(path, device)
     }
 
     /// Un fichero sin cambios sale de la caché al momento; los demás se mandan a leer.
