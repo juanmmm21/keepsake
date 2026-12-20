@@ -123,6 +123,10 @@ impl<B: Backend> RetryingBackend<B> {
         Self { inner, policy }
     }
 
+    pub fn inner(&self) -> &B {
+        &self.inner
+    }
+
     /// Tras un `put` que falló sin saber si llegó a entrar, un `AlreadyExists` solo vale como
     /// éxito si el objeto guardado es exactamente el que se subía.
     fn already_stored(&self, object: &ObjectRef, bytes: &[u8]) -> BackendResult<bool> {

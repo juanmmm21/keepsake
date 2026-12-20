@@ -6,6 +6,10 @@
 //! si el nombre ya existe (`hardlink@openssh.com`; si el servidor no lo tiene, `SSH_FXP_RENAME`,
 //! que en SFTP v3 tampoco pisa un fichero existente).
 //!
+//! Si la conexión se cae (red cortada, servidor reiniciado), la operación en curso falla como
+//! pasajera (`BackendError::Unavailable`) y la siguiente abre una conexión nueva, con las mismas
+//! comprobaciones que la primera: los reintentos los pone `retry`, encima de este almacén.
+//!
 //! La clave del servidor se comprueba siempre contra `known_hosts`, sin aceptar nunca una nueva
 //! por su cuenta. Se entra con una clave que no tenga frase o con el agente SSH: keepsake no pide
 //! ni guarda contraseñas de SSH.
@@ -227,10 +231,52 @@ fn split_port(host_port: &str) -> Option<(&str, u16)> {
     }
 }
 
-pub struct SftpBackend {
+/// Una sesión abierta. Se comparte entre hilos y se cambia entera por otra si se cae.
+struct Connection {
     sftp: SftpSession,
     /// La sesión SSH tiene que seguir abierta mientras se use su canal SFTP.
-    _ssh: client::Handle<HostKeyCheck>,
+    ssh: client::Handle<HostKeyCheck>,
+}
+
+/// Por qué no se pudo abrir la sesión, y si tiene sentido volver a intentarlo.
+struct ConnectFailure {
+    message: String,
+    /// Red, tiempo agotado o sesión rechazada por el camino; no lo es una clave de servidor
+    /// desconocida ni una autenticación fallida.
+    transient: bool,
+}
+
+impl ConnectFailure {
+    fn transient(message: String) -> Self {
+        Self {
+            message,
+            transient: true,
+        }
+    }
+
+    fn permanent(message: String) -> Self {
+        Self {
+            message,
+            transient: false,
+        }
+    }
+
+    fn into_error(self, location: &str) -> BackendError {
+        let location = location.to_owned();
+        let source = std::io::Error::other(self.message);
+        if self.transient {
+            BackendError::Unavailable { location, source }
+        } else {
+            BackendError::Io { location, source }
+        }
+    }
+}
+
+pub struct SftpBackend {
+    config: SftpConfig,
+    user: String,
+    /// `None` cuando la última se cayó: la siguiente operación abre otra.
+    connection: Mutex<Option<Arc<Connection>>>,
     runtime: &'static Runtime,
     root: String,
     location: String,
@@ -268,27 +314,69 @@ impl SftpBackend {
                     fail("no SSH user: write it in the URL, as sftp://user@host/path".to_owned())
                 })?,
         };
-        let opened = runtime.block_on(async {
-            tokio::time::timeout(CONNECT_TIMEOUT, open_session(config, &user))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(format!(
-                        "{}:{} did not complete the SSH connection in {} s",
-                        config.host,
-                        config.port,
-                        CONNECT_TIMEOUT.as_secs()
-                    ))
-                })
-        });
-        let (ssh, sftp) = opened.map_err(fail)?;
+        let connection = open_connection(runtime, config, &user)
+            .map_err(|failure| failure.into_error(&location))?;
         Ok(Self {
-            sftp,
-            _ssh: ssh,
+            config: config.clone(),
+            user,
+            connection: Mutex::new(Some(Arc::new(connection))),
             runtime,
             root: config.path.clone(),
             location,
             known_dirs: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// La sesión en uso o, si se cayó, una nueva. El cerrojo se mantiene mientras se conecta: si
+    /// varios hilos ven la caída a la vez, uno reconecta y los demás esperan y la aprovechan.
+    fn session(&self) -> BackendResult<Arc<Connection>> {
+        let mut current = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(connection) = current.as_ref()
+            && !connection.ssh.is_closed()
+        {
+            return Ok(connection.clone());
+        }
+        *current = None;
+        let fresh = Arc::new(
+            open_connection(self.runtime, &self.config, &self.user)
+                .map_err(|failure| failure.into_error(&self.location))?,
+        );
+        *current = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    /// Deja de usar una sesión que ha fallado, si nadie la ha cambiado ya por otra.
+    fn forget(&self, broken: &Arc<Connection>) {
+        let mut current = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if current
+            .as_ref()
+            .is_some_and(|connection| Arc::ptr_eq(connection, broken))
+        {
+            *current = None;
+        }
+    }
+
+    /// Hace una operación con la sesión en uso. Tras un fallo pasajero la sesión no se vuelve a
+    /// usar: una petición sin respuesta puede dejar el canal desfasado, y abrir otra es barato al
+    /// lado de lo que se tarda en notar la caída.
+    fn run<T>(
+        &self,
+        operation: impl AsyncFnOnce(&Connection) -> BackendResult<T>,
+    ) -> BackendResult<T> {
+        let connection = self.session()?;
+        let result = self.runtime.block_on(operation(&connection));
+        if let Err(error) = &result
+            && error.is_transient()
+        {
+            self.forget(&connection);
+        }
+        result
     }
 
     /// Ruta en el servidor de una ruta del repositorio (`""` es la raíz).
@@ -300,15 +388,27 @@ impl SftpBackend {
         }
     }
 
+    /// Un estado de SFTP es la respuesta del servidor (permiso, no existe, disco lleno) y no
+    /// cambia por insistir; cualquier otro fallo (tiempo agotado, conexión cortada, respuesta
+    /// que no cuadra) es de la conexión.
     fn error_at(&self, relative: &str, error: &SftpError) -> BackendError {
-        let kind = if status_is(error, StatusCode::PermissionDenied) {
-            std::io::ErrorKind::PermissionDenied
-        } else {
-            std::io::ErrorKind::Other
-        };
-        BackendError::Io {
-            location: self.location_of(relative),
-            source: std::io::Error::new(kind, describe(error)),
+        let location = self.location_of(relative);
+        match error {
+            SftpError::Status(_) => {
+                let kind = if status_is(error, StatusCode::PermissionDenied) {
+                    std::io::ErrorKind::PermissionDenied
+                } else {
+                    std::io::ErrorKind::Other
+                };
+                BackendError::Io {
+                    location,
+                    source: std::io::Error::new(kind, describe(error)),
+                }
+            }
+            _ => BackendError::Unavailable {
+                location,
+                source: std::io::Error::other(describe(error)),
+            },
         }
     }
 
@@ -320,10 +420,23 @@ impl SftpBackend {
         }
     }
 
+    /// Los fallos de leer o escribir un fichero abierto llegan como `io::Error`; dentro va el
+    /// error de SFTP cuando lo hay. Sin él, salvo un fichero más corto de lo esperado, es la
+    /// conexión la que ha fallado.
     fn io_error(&self, relative: &str, source: std::io::Error) -> BackendError {
-        BackendError::Io {
-            location: self.location_of(relative),
-            source,
+        let location = self.location_of(relative);
+        let transient = match source
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<SftpError>())
+        {
+            Some(SftpError::Status(_)) => false,
+            Some(_) => true,
+            None => source.kind() != std::io::ErrorKind::UnexpectedEof,
+        };
+        if transient {
+            BackendError::Unavailable { location, source }
+        } else {
+            BackendError::Io { location, source }
         }
     }
 
@@ -338,13 +451,15 @@ impl SftpBackend {
     /// Entradas de una carpeta del repositorio, como rutas relativas. Una carpeta que no existe
     /// está vacía, como en la carpeta local.
     fn read_dir(&self, relative: &str) -> BackendResult<Vec<String>> {
-        let entries = match self
-            .runtime
-            .block_on(self.sftp.read_dir(self.remote(relative)))
-        {
-            Ok(entries) => entries,
-            Err(error) if status_is(&error, StatusCode::NoSuchFile) => return Ok(Vec::new()),
-            Err(error) => return Err(self.error_at(relative, &error)),
+        let entries = self.run(async |connection| {
+            match connection.sftp.read_dir(self.remote(relative)).await {
+                Ok(entries) => Ok(Some(entries)),
+                Err(error) if status_is(&error, StatusCode::NoSuchFile) => Ok(None),
+                Err(error) => Err(self.error_at(relative, &error)),
+            }
+        })?;
+        let Some(entries) = entries else {
+            return Ok(Vec::new());
         };
         let mut names = Vec::new();
         for entry in entries {
@@ -375,8 +490,12 @@ impl SftpBackend {
             .map_err(|error| self.error(object, &error))
     }
 
-    async fn exists_remote(&self, object: &ObjectRef) -> BackendResult<bool> {
-        match self.sftp.metadata(self.remote(&object.path())).await {
+    async fn exists_remote(
+        &self,
+        connection: &Connection,
+        object: &ObjectRef,
+    ) -> BackendResult<bool> {
+        match connection.sftp.metadata(self.remote(&object.path())).await {
             Ok(_) => Ok(true),
             Err(error) if status_is(&error, StatusCode::NoSuchFile) => Ok(false),
             Err(error) => Err(self.error(object, &error)),
@@ -384,13 +503,13 @@ impl SftpBackend {
     }
 
     /// Crea la carpeta del repositorio `relative` y las que le faltan por encima, raíz incluida.
-    async fn ensure_dir(&self, relative: &str) -> BackendResult<()> {
+    async fn ensure_dir(&self, connection: &Connection, relative: &str) -> BackendResult<()> {
         let full = self.remote(relative);
         if self.is_known_dir(&full) {
             return Ok(());
         }
         // Lo normal es que ya exista: una pregunta en vez de una por nivel.
-        if let Ok(metadata) = self.sftp.metadata(full.as_str()).await
+        if let Ok(metadata) = connection.sftp.metadata(full.as_str()).await
             && metadata.is_dir()
         {
             self.remember_dir(full);
@@ -409,20 +528,22 @@ impl SftpBackend {
             if self.is_known_dir(&path) {
                 continue;
             }
-            if let Err(error) = self.sftp.create_dir(path.as_str()).await {
+            if let Err(error) = connection.sftp.create_dir(path.as_str()).await {
                 // Ya existía (o la acaba de crear otro hilo): vale si es una carpeta.
-                let is_dir = self
+                let is_dir = connection
                     .sftp
                     .metadata(path.as_str())
                     .await
                     .is_ok_and(|metadata| metadata.is_dir());
                 if !is_dir {
-                    return Err(BackendError::Io {
-                        location: format!("{}: {path}", self.location),
-                        source: std::io::Error::other(format!(
-                            "cannot create the folder: {}",
-                            describe(&error)
-                        )),
+                    let location = format!("{}: {path}", self.location);
+                    let source = std::io::Error::other(format!(
+                        "cannot create the folder: {}",
+                        describe(&error)
+                    ));
+                    return Err(match error {
+                        SftpError::Status(_) => BackendError::Io { location, source },
+                        _ => BackendError::Unavailable { location, source },
                     });
                 }
             }
@@ -445,9 +566,14 @@ impl SftpBackend {
             .insert(path);
     }
 
-    async fn upload(&self, temp: &str, bytes: &[u8]) -> std::io::Result<()> {
+    async fn upload(
+        &self,
+        connection: &Connection,
+        temp: &str,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
         // EXCLUDE: el temporal tiene un nombre aleatorio, pero si chocara no se pisa nada.
-        let mut file = self
+        let mut file = connection
             .sftp
             .open_with_flags(
                 temp,
@@ -462,12 +588,17 @@ impl SftpBackend {
         file.shutdown().await
     }
 
-    async fn put_async(&self, object: &ObjectRef, bytes: &[u8]) -> BackendResult<()> {
+    async fn put_async(
+        &self,
+        connection: &Connection,
+        object: &ObjectRef,
+        bytes: &[u8],
+    ) -> BackendResult<()> {
         let relative = object.path();
         let (dir, name) = relative.rsplit_once('/').unwrap_or(("", relative.as_str()));
-        self.ensure_dir(dir).await?;
+        self.ensure_dir(connection, dir).await?;
         // Mirar antes ahorra subir 16 MiB para nada; lo que manda es el enlace de después.
-        if self.exists_remote(object).await? {
+        if self.exists_remote(connection, object).await? {
             return Err(BackendError::AlreadyExists { object: *object });
         }
         let temp = self.remote(&format!(
@@ -477,46 +608,51 @@ impl SftpBackend {
             } else {
                 format!("{dir}/")
             },
-            random_suffix().map_err(|error| self.io_error(&relative, error))?
+            random_suffix().map_err(|source| BackendError::Io {
+                location: self.location_of(&relative),
+                source,
+            })?
         ));
         let target = self.remote(&relative);
-        if let Err(error) = self.upload(&temp, bytes).await {
-            self.discard(&temp).await;
+        if let Err(error) = self.upload(connection, &temp, bytes).await {
+            discard(connection, &temp).await;
             return Err(self.io_error(&relative, error));
         }
-        let published = match self.sftp.hardlink(temp.as_str(), target.as_str()).await {
+        let sftp = &connection.sftp;
+        let published = match sftp.hardlink(temp.as_str(), target.as_str()).await {
             Ok(true) => {
-                self.discard(&temp).await;
+                discard(connection, &temp).await;
                 Ok(())
             }
             Ok(false) => {
-                let renamed = self.sftp.rename(temp.as_str(), target.as_str()).await;
+                let renamed = sftp.rename(temp.as_str(), target.as_str()).await;
                 if renamed.is_err() {
-                    self.discard(&temp).await;
+                    discard(connection, &temp).await;
                 }
                 renamed
             }
             Err(error) => {
-                self.discard(&temp).await;
+                discard(connection, &temp).await;
                 Err(error)
             }
         };
         match published {
             Ok(()) => Ok(()),
             // SFTP v3 no tiene un código para «ya existe»: se mira si el nombre está ocupado.
-            Err(_) if self.exists_remote(object).await? => {
+            Err(SftpError::Status(_)) if self.exists_remote(connection, object).await? => {
                 Err(BackendError::AlreadyExists { object: *object })
             }
             Err(error) => Err(self.error(object, &error)),
         }
     }
 
-    /// Borra un temporal que ya no sirve. Si no se puede (conexión caída), se queda: el listado
-    /// no ve los temporales y no estorban a ninguna copia, así que no merece tapar el error de
-    /// verdad, que es el que se devuelve.
-    async fn discard(&self, temp: &str) {
-        let _ = self.sftp.remove_file(temp).await;
-    }
+}
+
+/// Borra un temporal que ya no sirve. Si no se puede (conexión caída), se queda: el listado no ve
+/// los temporales y no estorban a ninguna copia, así que no merece tapar el error de verdad, que
+/// es el que se devuelve.
+async fn discard(connection: &Connection, temp: &str) {
+    let _ = connection.sftp.remove_file(temp).await;
 }
 
 impl Backend for SftpBackend {
@@ -548,16 +684,20 @@ impl Backend for SftpBackend {
     }
 
     fn size(&self, object: &ObjectRef) -> BackendResult<u64> {
-        self.runtime
-            .block_on(self.sftp.metadata(self.remote(&object.path())))
-            .map(|metadata| metadata.len())
-            .map_err(|error| self.error(object, &error))
+        self.run(async |connection| {
+            connection
+                .sftp
+                .metadata(self.remote(&object.path()))
+                .await
+                .map(|metadata| metadata.len())
+                .map_err(|error| self.error(object, &error))
+        })
     }
 
     fn get(&self, object: &ObjectRef, range: Option<Range<u64>>) -> BackendResult<Vec<u8>> {
         let relative = object.path();
-        self.runtime.block_on(async {
-            let mut file = self
+        self.run(async |connection| {
+            let mut file = connection
                 .sftp
                 .open(self.remote(&relative))
                 .await
@@ -590,13 +730,17 @@ impl Backend for SftpBackend {
     }
 
     fn put(&self, object: &ObjectRef, bytes: &[u8]) -> BackendResult<()> {
-        self.runtime.block_on(self.put_async(object, bytes))
+        self.run(async |connection| self.put_async(connection, object, bytes).await)
     }
 
     fn delete(&self, object: &ObjectRef) -> BackendResult<()> {
-        self.runtime
-            .block_on(self.sftp.remove_file(self.remote(&object.path())))
-            .map_err(|error| self.error(object, &error))
+        self.run(async |connection| {
+            connection
+                .sftp
+                .remove_file(self.remote(&object.path()))
+                .await
+                .map_err(|error| self.error(object, &error))
+        })
     }
 }
 
@@ -623,12 +767,29 @@ fn random_suffix() -> std::io::Result<String> {
     Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Conecta, comprueba la clave del servidor, entra y abre el subsistema SFTP. Los errores son
-/// frases para el usuario.
-async fn open_session(
+/// Abre una sesión con un tiempo máximo para todo el proceso.
+fn open_connection(
+    runtime: &Runtime,
     config: &SftpConfig,
     user: &str,
-) -> Result<(client::Handle<HostKeyCheck>, SftpSession), String> {
+) -> Result<Connection, ConnectFailure> {
+    runtime.block_on(async {
+        tokio::time::timeout(CONNECT_TIMEOUT, open_session(config, user))
+            .await
+            .unwrap_or_else(|_| {
+                Err(ConnectFailure::transient(format!(
+                    "{}:{} did not complete the SSH connection in {} s",
+                    config.host,
+                    config.port,
+                    CONNECT_TIMEOUT.as_secs()
+                )))
+            })
+    })
+}
+
+/// Conecta, comprueba la clave del servidor, entra y abre el subsistema SFTP. Los errores son
+/// frases para el usuario.
+async fn open_session(config: &SftpConfig, user: &str) -> Result<Connection, ConnectFailure> {
     let files = known_hosts_files(config);
     let mut ssh_config = client::Config {
         keepalive_interval: Some(KEEPALIVE_INTERVAL),
@@ -664,28 +825,35 @@ async fn open_session(
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
             return Err(match rejected {
-                Some(reason) => format!("host key verification failed: {reason}"),
-                None => format!("cannot connect to {address}: {error}"),
+                Some(reason) => {
+                    ConnectFailure::permanent(format!("host key verification failed: {reason}"))
+                }
+                None => ConnectFailure::transient(format!("cannot connect to {address}: {error}")),
             });
         }
     };
-    authenticate(&mut ssh, user, config.key.as_deref()).await?;
-    let channel = ssh
-        .channel_open_session()
+    authenticate(&mut ssh, user, config.key.as_deref())
         .await
-        .map_err(|error| format!("{address} refused an SSH session: {error}"))?;
+        .map_err(ConnectFailure::permanent)?;
+    let channel = ssh.channel_open_session().await.map_err(|error| {
+        ConnectFailure::transient(format!("{address} refused an SSH session: {error}"))
+    })?;
     channel
         .request_subsystem(true, "sftp")
         .await
-        .map_err(|error| format!("{address} does not offer SFTP: {error}"))?;
+        .map_err(|error| {
+            ConnectFailure::transient(format!("{address} does not offer SFTP: {error}"))
+        })?;
     let sftp_config = russh_sftp::client::Config {
         request_timeout_secs: REQUEST_TIMEOUT_SECS,
         ..Default::default()
     };
     let sftp = SftpSession::new_with_config(channel.into_stream(), sftp_config)
         .await
-        .map_err(|error| format!("{address} does not offer SFTP: {}", describe(&error)))?;
-    Ok((ssh, sftp))
+        .map_err(|error| {
+            ConnectFailure::transient(format!("{address} does not offer SFTP: {}", describe(&error)))
+        })?;
+    Ok(Connection { sftp, ssh })
 }
 
 fn known_hosts_files(config: &SftpConfig) -> Vec<PathBuf> {
@@ -1109,9 +1277,10 @@ mod tests {
         assert_eq!(stored.len(), 300_000);
         assert!(stored.iter().all(|byte| *byte == stored[0]));
         // Ningún temporal se ha quedado en la carpeta.
+        let connection = backend.session().unwrap();
         let leftovers = backend
             .runtime
-            .block_on(backend.sftp.read_dir(backend.remote("locks")))
+            .block_on(connection.sftp.read_dir(backend.remote("locks")))
             .unwrap()
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(TEMP_SUFFIX))
             .count();
@@ -1151,6 +1320,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reopened.read_blob(BlobType::Data, &id).unwrap(), data);
+    }
+
+    /// Corta la sesión SSH desde este lado, como una red que se cae.
+    fn cut(backend: &SftpBackend) {
+        let connection = backend.session().unwrap();
+        backend
+            .runtime
+            .block_on(connection.ssh.disconnect(
+                russh::Disconnect::ByApplication,
+                "test",
+                "en",
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs an SFTP server: scripts/sftp-test.sh"]
+    fn sftp_reconnects_after_the_connection_drops() {
+        use crate::retry::{RetryPolicy, RetryingBackend};
+
+        let backend = SftpBackend::connect(&test_config()).unwrap();
+        let object = ObjectRef::Pack(ks_core::ObjectId::of_stored(b"before"));
+        backend.put(&object, &[7; 100_000]).unwrap();
+        let first = backend.session().unwrap();
+
+        // Sin reintentos, la operación que pilla la caída falla como pasajera o ya ve la
+        // conexión cerrada y abre otra; la siguiente siempre funciona.
+        cut(&backend);
+        match backend.get(&object, None) {
+            Ok(bytes) => assert_eq!(bytes, vec![7; 100_000]),
+            Err(error) => assert!(error.is_transient(), "{error}"),
+        }
+        assert_eq!(backend.get(&object, None).unwrap(), vec![7; 100_000]);
+        assert!(!Arc::ptr_eq(&first, &backend.session().unwrap()));
+
+        // Con reintentos, la caída no se nota.
+        let retrying = RetryingBackend::new(
+            backend,
+            RetryPolicy {
+                initial_delay: Duration::from_millis(10),
+                ..RetryPolicy::default()
+            },
+        );
+        for n in 0..3u8 {
+            let object = ObjectRef::Pack(ks_core::ObjectId::of_stored(&[n]));
+            cut(retrying.inner());
+            retrying.put(&object, &[n; 50_000]).unwrap();
+            cut(retrying.inner());
+            assert_eq!(retrying.get(&object, None).unwrap(), vec![n; 50_000]);
+        }
+        cut(retrying.inner());
+        assert_eq!(retrying.list(ObjectKind::Pack).unwrap().len(), 4);
     }
 
     #[test]
