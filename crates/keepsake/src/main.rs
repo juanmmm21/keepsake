@@ -1,6 +1,7 @@
 mod format;
 mod passphrase;
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -9,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Timestamp};
-use ks_repo::{BackupOptions, LocalBackend, Repository};
+use ks_repo::{BackupOptions, Exclusions, LocalBackend, Repository};
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
 #[derive(Debug, Parser)]
@@ -57,6 +58,8 @@ enum Command {
         /// Threads that read, chunk, compress and encrypt files (defaults to one per CPU core).
         #[arg(long, env = "KEEPSAKE_THREADS")]
         threads: Option<NonZeroUsize>,
+        #[command(flatten)]
+        exclude: ExcludeArgs,
     },
     /// List the snapshots in the repository.
     Snapshots,
@@ -73,6 +76,57 @@ enum Command {
         #[arg(long)]
         target: PathBuf,
     },
+}
+
+/// What to leave out of a backup. The paths given on the command line are never excluded: the
+/// rules apply to what is inside them.
+#[derive(Debug, clap::Args)]
+struct ExcludeArgs {
+    /// Leave out what matches this pattern, with .gitignore syntax against the absolute path:
+    /// `*.tmp` in any folder, `/home/alice/tmp` only there, `build/` only folders, `!` brings
+    /// something back (can be repeated).
+    #[arg(short = 'e', long = "exclude", value_name = "PATTERN")]
+    patterns: Vec<String>,
+    /// Read exclude patterns from a file, one per line; blank lines and lines starting with `#`
+    /// are ignored (can be repeated).
+    #[arg(long = "exclude-file", value_name = "FILE")]
+    files: Vec<PathBuf>,
+    /// Leave out the contents of folders holding a valid CACHEDIR.TAG (the folder and its tag
+    /// are kept).
+    #[arg(long)]
+    exclude_caches: bool,
+    /// Leave out the contents of folders holding a file with this name, such as `.nobackup`
+    /// (the folder and that file are kept; can be repeated).
+    #[arg(long = "exclude-if-present", value_name = "NAME")]
+    markers: Vec<OsString>,
+    /// Stay on the file system of each path given: other mount points are kept as empty
+    /// folders.
+    #[arg(short = 'x', long)]
+    one_file_system: bool,
+}
+
+impl ExcludeArgs {
+    fn exclusions(&self) -> Result<Exclusions, String> {
+        let mut builder = Exclusions::builder();
+        for pattern in &self.patterns {
+            builder
+                .pattern(pattern)
+                .map_err(|error| error.to_string())?;
+        }
+        for file in &self.files {
+            builder
+                .pattern_file(file)
+                .map_err(|error| error.to_string())?;
+        }
+        for marker in &self.markers {
+            builder.marker(marker).map_err(|error| error.to_string())?;
+        }
+        builder
+            .exclude_caches(self.exclude_caches)
+            .one_file_system(self.one_file_system)
+            .build()
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// Salida cuando la copia terminó pero se saltó algo (mismo criterio que restic).
@@ -191,7 +245,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             tags,
             host,
             threads,
+            exclude,
         } => {
+            // Las reglas se comprueban antes de pedir la frase: un patrón mal escrito no debería
+            // costar teclearla para nada.
+            let exclusions = exclude.exclusions()?;
             let mut repo = open(&cli)?;
             let hostname = match host {
                 Some(host) => host.clone(),
@@ -202,6 +260,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 tags: tags.clone(),
                 time: now()?,
                 threads: *threads,
+                exclusions,
             };
             let summary =
                 ks_repo::backup(&mut repo, paths, options).map_err(|error| error.to_string())?;
@@ -212,12 +271,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let snapshot = summary.snapshot.map(|id| id.to_hex()).unwrap_or_default();
             writeln!(
                 out,
-                "snapshot {} saved: {} files ({} unchanged), {} folders, {} links, {} read, {} new ({} stored in {} packs)",
+                "snapshot {} saved: {} files ({} unchanged), {} folders, {} links, {} excluded, {} read, {} new ({} stored in {} packs)",
                 &snapshot[..snapshot.len().min(8)],
                 summary.files,
                 summary.unchanged_files,
                 summary.dirs,
                 summary.symlinks,
+                summary.excluded,
                 format::bytes(summary.bytes_read),
                 format::bytes(summary.written.new_plain_bytes),
                 format::bytes(summary.written.stored_bytes),
