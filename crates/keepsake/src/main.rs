@@ -13,10 +13,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Timestamp};
 use ks_repo::{
-    Backend, BackupOptions, BackupProgress, BackupSummary, Exclusions, GroupBy, GroupKey,
-    GroupPlan, LocalBackend, LockKind, PruneOptions, PruneReport, Rate, RepoError, RepoLock,
-    Repository, RetentionPolicy, RetryEvent, RetryPolicy, RetryingBackend, S3Backend, S3Config,
-    SftpBackend, SftpConfig, ThrottledBackend,
+    Backend, BackupOptions, BackupProgress, BackupSummary, CheckOptions, CheckReport, Exclusions,
+    GroupBy, GroupKey, GroupPlan, LocalBackend, LockKind, PruneOptions, PruneReport, Rate,
+    ReadData, RepoError, RepoLock, Repository, RetentionPolicy, RetryEvent, RetryPolicy,
+    RetryingBackend, S3Backend, S3Config, SftpBackend, SftpConfig, ThrottledBackend,
 };
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
@@ -186,6 +186,27 @@ enum Command {
             value_parser = clap::value_parser!(u8).range(0..=100)
         )]
         max_unused: u8,
+    },
+    /// Check that every snapshot can be restored: indexes, snapshots and trees open, every
+    /// pack they name is there with the right size, and every blob in use is indexed. Packs are
+    /// not downloaded unless --read-data is given. Exits with 1 if anything is damaged.
+    Check {
+        /// Also download packs, verify their hash and header and decrypt every blob in them. With
+        /// a percentage (--read-data=10), only a random sample of that share of the packs, at
+        /// least one: checking a part each time ends up covering them all.
+        #[arg(
+            long,
+            value_name = "PERCENT",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "100",
+            value_parser = parse_percent
+        )]
+        read_data: Option<f64>,
+        /// Do not lock the repository, for one that cannot be written to (a read-only copy).
+        /// A prune running at the same time could then make data look missing.
+        #[arg(long)]
+        no_lock: bool,
     },
     /// Remove abandoned locks: not refreshed for 30 minutes, or left by a process of this
     /// machine that no longer runs. Abandoned locks are also removed by any command that locks.
@@ -384,6 +405,66 @@ fn parse_margin(text: &str) -> Result<std::time::Duration, String> {
         .parse()
         .map_err(|error| format!("{text:?} is not a duration such as 24h or 90m: {error}"))?;
     std::time::Duration::try_from(parsed).map_err(|_| format!("{text:?} is negative"))
+}
+
+/// Un porcentaje mayor que 0 y como mucho 100 (`10`, `2.5` o `10%`), como fracción de 0 a 1.
+fn parse_percent(text: &str) -> Result<f64, String> {
+    let number = text.strip_suffix('%').unwrap_or(text).trim();
+    let percent: f64 = number
+        .parse()
+        .map_err(|_| format!("{text:?} is not a percentage such as 10 or 2.5"))?;
+    if !(percent > 0.0 && percent <= 100.0) {
+        return Err(format!("{text:?} must be above 0 and at most 100"));
+    }
+    Ok(percent / 100.0)
+}
+
+fn check_text(report: &CheckReport) -> Vec<String> {
+    let mut lines: Vec<String> = report
+        .findings
+        .iter()
+        .map(|finding| {
+            let label = if finding.is_error() { "error" } else { "note" };
+            format!("{label}: {finding}")
+        })
+        .collect();
+    lines.push(format!(
+        "checked {}, {}, {} and {} in {} ({})",
+        format::count(report.snapshots, "snapshot"),
+        format::count(report.trees, "tree"),
+        format::count(report.data_blobs, "data blob"),
+        match report.indexes {
+            1 => "1 index".to_owned(),
+            n => format!("{n} indexes"),
+        },
+        format::count(report.packs, "pack"),
+        if report.packs_read > 0 {
+            format!(
+                "{} read, {}",
+                format::count(report.packs_read, "pack"),
+                format::bytes(report.bytes_read)
+            )
+        } else {
+            "no data read".to_owned()
+        }
+    ));
+    if report.pending_deletions > 0 {
+        lines.push(format!(
+            "{} marked by {} wait for a later prune",
+            format::count(report.marked_packs, "pack"),
+            format::count(report.pending_deletions, "pending deletion")
+        ));
+    }
+    let errors = report.errors().count() as u64;
+    lines.push(if errors == 0 {
+        "no errors found".to_owned()
+    } else {
+        format!(
+            "{} found: some snapshots may not restore completely",
+            format::count(errors, "error")
+        )
+    });
+    lines
 }
 
 fn prune_text(report: &PruneReport, zone: &jiff::tz::TimeZone) -> Vec<String> {
@@ -977,6 +1058,39 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             print_cache_warnings(&mut repo);
             for line in prune_text(&report, &jiff::tz::TimeZone::system()) {
                 writeln!(out, "{line}").map_err(print_error)?;
+            }
+        }
+        Command::Check { read_data, no_lock } => {
+            // Sin caché: lo que se comprueba es lo que hay en el almacén, y un índice dañado
+            // tiene que salir en el informe, no impedir abrir el repositorio.
+            let backend = backend(&cli)?;
+            let passphrase = passphrase(&cli, false)?;
+            let repo = Repository::open_unindexed(backend, &passphrase)
+                .map_err(|error| error.to_string())?;
+            let held = if *no_lock {
+                None
+            } else {
+                Some(lock(&repo, LockKind::Shared)?)
+            };
+            let options = CheckOptions {
+                read_data: match read_data {
+                    None => ReadData::Skip,
+                    Some(fraction) if *fraction >= 1.0 => ReadData::All,
+                    Some(fraction) => ReadData::Sample {
+                        fraction: *fraction,
+                    },
+                },
+            };
+            let result = repo.check(held.as_ref().map(RepoLock::monitor).as_ref(), &options);
+            if let Some(held) = held {
+                release(held);
+            }
+            let report = result.map_err(|error| error.to_string())?;
+            for line in check_text(&report) {
+                writeln!(out, "{line}").map_err(print_error)?;
+            }
+            if report.is_damaged() {
+                return Ok(ExitCode::FAILURE);
             }
         }
         Command::Unlock { all } => {
