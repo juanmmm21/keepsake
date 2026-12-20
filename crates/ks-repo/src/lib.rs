@@ -15,6 +15,7 @@ pub mod memory;
 mod packer;
 pub mod progress;
 pub mod prune;
+pub mod repair;
 pub mod repository;
 pub mod restorer;
 pub mod retention;
@@ -42,6 +43,7 @@ pub use prune::{
     DEFAULT_MARGIN, DEFAULT_MAX_UNUSED, MarkReport, PruneOptions, PruneReport, SweepReport,
     WaitingDeletion,
 };
+pub use repair::{IndexProblem, RemovedIndex, RepairOptions, RepairReport};
 pub use repository::Repository;
 pub use restorer::{RestoreSummary, restore};
 pub use retention::{
