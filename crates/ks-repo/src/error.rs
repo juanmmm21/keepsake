@@ -51,6 +51,20 @@ pub enum RepoError {
     #[error("the backup stopped: a worker thread ended before finishing its part")]
     PipelineStopped,
 
+    #[error("cannot take {wanted} lock, the repository is in use: {}", holders.join("; "))]
+    Locked {
+        wanted: &'static str,
+        holders: Vec<String>,
+    },
+
+    /// El bloqueo propio se perdió o lleva demasiado sin renovarse: se para antes de escribir
+    /// nada más sin su protección.
+    #[error("lost the repository lock ({reason}), stopping so that nothing is written without it")]
+    LockLost { reason: String },
+
+    #[error("could not start the thread that refreshes the repository lock: {0}")]
+    LockThread(std::io::Error),
+
     #[error("could not {action} {}: {source}", path.display())]
     Fs {
         action: &'static str,

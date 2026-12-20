@@ -1719,6 +1719,7 @@ dependencies = [
  "getrandom 0.4.4",
  "ignore",
  "ks-core",
+ "nix",
  "opendal",
  "russh",
  "russh-sftp",
