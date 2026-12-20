@@ -15,6 +15,7 @@ pub mod repository;
 pub mod restorer;
 mod runtime;
 pub mod s3;
+pub mod sftp;
 pub mod walk;
 
 pub use archiver::{BackupOptions, BackupSummary, Changes, backup};
@@ -30,4 +31,5 @@ pub use progress::{BackupProgress, ProgressReport};
 pub use repository::Repository;
 pub use restorer::{RestoreSummary, restore};
 pub use s3::{S3Backend, S3Config, S3UrlError};
+pub use sftp::{SftpBackend, SftpConfig, SftpUrlError};
 pub use walk::walk;
