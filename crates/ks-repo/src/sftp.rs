@@ -645,7 +645,6 @@ impl SftpBackend {
             Err(error) => Err(self.error(object, &error)),
         }
     }
-
 }
 
 /// Borra un temporal que ya no sirve. Si no se puede (conexión caída), se queda: el listado no ve
@@ -851,7 +850,10 @@ async fn open_session(config: &SftpConfig, user: &str) -> Result<Connection, Con
     let sftp = SftpSession::new_with_config(channel.into_stream(), sftp_config)
         .await
         .map_err(|error| {
-            ConnectFailure::transient(format!("{address} does not offer SFTP: {}", describe(&error)))
+            ConnectFailure::transient(format!(
+                "{address} does not offer SFTP: {}",
+                describe(&error)
+            ))
         })?;
     Ok(Connection { sftp, ssh })
 }
@@ -1327,11 +1329,11 @@ mod tests {
         let connection = backend.session().unwrap();
         backend
             .runtime
-            .block_on(connection.ssh.disconnect(
-                russh::Disconnect::ByApplication,
-                "test",
-                "en",
-            ))
+            .block_on(
+                connection
+                    .ssh
+                    .disconnect(russh::Disconnect::ByApplication, "test", "en"),
+            )
             .unwrap();
     }
 

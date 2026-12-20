@@ -108,6 +108,42 @@ impl<B: Backend + ?Sized> Backend for std::sync::Arc<B> {
     fn delete(&self, object: &ObjectRef) -> BackendResult<()> {
         (**self).delete(object)
     }
+
+    fn exists(&self, object: &ObjectRef) -> BackendResult<bool> {
+        (**self).exists(object)
+    }
+}
+
+/// Para poder envolver el almacén elegido al arrancar (`Box<dyn Backend>`) con reintentos o
+/// límites de ancho de banda.
+impl<B: Backend + ?Sized> Backend for Box<B> {
+    fn location(&self) -> String {
+        (**self).location()
+    }
+
+    fn list(&self, kind: ObjectKind) -> BackendResult<Vec<ObjectRef>> {
+        (**self).list(kind)
+    }
+
+    fn size(&self, object: &ObjectRef) -> BackendResult<u64> {
+        (**self).size(object)
+    }
+
+    fn get(&self, object: &ObjectRef, range: Option<Range<u64>>) -> BackendResult<Vec<u8>> {
+        (**self).get(object, range)
+    }
+
+    fn put(&self, object: &ObjectRef, bytes: &[u8]) -> BackendResult<()> {
+        (**self).put(object, bytes)
+    }
+
+    fn delete(&self, object: &ObjectRef) -> BackendResult<()> {
+        (**self).delete(object)
+    }
+
+    fn exists(&self, object: &ObjectRef) -> BackendResult<bool> {
+        (**self).exists(object)
+    }
 }
 
 pub(crate) fn check_range(object: &ObjectRef, size: u64, range: &Range<u64>) -> BackendResult<()> {

@@ -36,7 +36,10 @@ impl Rate {
     /// Apunta `bytes` movidos desde `started` y dice cuánto hay que esperar para no pasarse.
     fn charge(&self, bytes: u64, started: Instant, now: Instant) -> Duration {
         let cost = Duration::from_secs_f64(bytes as f64 / self.bytes_per_second as f64);
-        let mut busy_until = self.busy_until.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut busy_until = self
+            .busy_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         // Un rato sin mover nada no se acumula como crédito para después.
         let from = busy_until.map_or(started, |busy| busy.max(started));
         let until = from + cost;
@@ -142,11 +145,8 @@ mod tests {
 
     #[test]
     fn uploads_and_downloads_keep_to_their_rate() {
-        let backend = ThrottledBackend::new(
-            MemoryBackend::new(),
-            Rate::new(100_000),
-            Rate::new(200_000),
-        );
+        let backend =
+            ThrottledBackend::new(MemoryBackend::new(), Rate::new(100_000), Rate::new(200_000));
         let started = Instant::now();
         for n in 0..4u8 {
             let object = ObjectRef::Pack(ObjectId::of_stored(&[n]));

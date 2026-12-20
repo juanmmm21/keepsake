@@ -64,9 +64,10 @@ impl RetryPolicy {
     /// Espera antes del reintento que sigue al intento `attempt` (desde 1): exponencial con tope y
     /// un azar de ±25 % para que varios hilos (o equipos) no vuelvan a la vez.
     pub fn delay(&self, attempt: u32) -> Duration {
-        let doubled = self
-            .initial_delay
-            .saturating_mul(1u32.checked_shl(attempt.saturating_sub(1)).unwrap_or(u32::MAX));
+        let doubled = self.initial_delay.saturating_mul(
+            1u32.checked_shl(attempt.saturating_sub(1))
+                .unwrap_or(u32::MAX),
+        );
         let capped = doubled.min(self.max_delay);
         capped.mul_f64(0.75 + 0.5 * random_unit())
     }
@@ -74,10 +75,7 @@ impl RetryPolicy {
     /// Ejecuta `operation` hasta que salga bien, falle por algo que no sea pasajero o se acaben
     /// los reintentos; en ese caso devuelve el último error. `operation` recibe el número de
     /// intento, desde 1.
-    pub fn run<T>(
-        &self,
-        mut operation: impl FnMut(u32) -> BackendResult<T>,
-    ) -> BackendResult<T> {
+    pub fn run<T>(&self, mut operation: impl FnMut(u32) -> BackendResult<T>) -> BackendResult<T> {
         let attempts = self.retries.saturating_add(1);
         let mut attempt = 1;
         loop {
@@ -155,10 +153,12 @@ impl<B: Backend> Backend for RetryingBackend<B> {
     }
 
     fn put(&self, object: &ObjectRef, bytes: &[u8]) -> BackendResult<()> {
-        match self.policy.run(|attempt| match self.inner.put(object, bytes) {
-            Err(BackendError::AlreadyExists { .. }) if attempt > 1 => Ok(false),
-            other => other.map(|()| true),
-        })? {
+        match self
+            .policy
+            .run(|attempt| match self.inner.put(object, bytes) {
+                Err(BackendError::AlreadyExists { .. }) if attempt > 1 => Ok(false),
+                other => other.map(|()| true),
+            })? {
             true => Ok(()),
             false if self.already_stored(object, bytes)? => Ok(()),
             false => Err(BackendError::AlreadyExists { object: *object }),
@@ -224,7 +224,8 @@ mod tests {
             let fail = {
                 let _one_at_a_time = self.gate.lock().unwrap();
                 let left = self.failures.load(Ordering::SeqCst);
-                self.failures.store(left.saturating_sub(1), Ordering::SeqCst);
+                self.failures
+                    .store(left.saturating_sub(1), Ordering::SeqCst);
                 left > 0
             };
             if !fail {
@@ -347,7 +348,14 @@ mod tests {
             max_delay: Duration::from_secs(30),
             notify: None,
         };
-        for (attempt, base) in [(1, 1.0), (2, 2.0), (3, 4.0), (5, 16.0), (6, 30.0), (40, 30.0)] {
+        for (attempt, base) in [
+            (1, 1.0),
+            (2, 2.0),
+            (3, 4.0),
+            (5, 16.0),
+            (6, 30.0),
+            (40, 30.0),
+        ] {
             let delay = policy.delay(attempt).as_secs_f64();
             assert!(
                 (base * 0.75..base * 1.25).contains(&delay),
