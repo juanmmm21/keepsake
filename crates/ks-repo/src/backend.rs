@@ -32,8 +32,24 @@ pub enum BackendError {
         source: std::io::Error,
     },
 
+    /// Un fallo que puede arreglarse solo: red caída, tiempo agotado, servidor saturado (5xx,
+    /// 429) o conexión cortada. Es el único que se reintenta (`retry`); un permiso denegado o un
+    /// bucket que no existe no mejoran por insistir.
+    #[error("storage unavailable at {location}: {source}")]
+    Unavailable {
+        location: String,
+        source: std::io::Error,
+    },
+
     #[error(transparent)]
     Layout(#[from] LayoutError),
+}
+
+impl BackendError {
+    /// Si merece la pena repetir la operación tras una espera.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Unavailable { .. })
+    }
 }
 
 pub type BackendResult<T> = Result<T, BackendError>;
