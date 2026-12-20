@@ -42,6 +42,41 @@ pub fn bytes(count: u64) -> String {
     }
 }
 
+/// `1 file`, `3 files`: solo para palabras que hacen el plural con una `s`.
+pub fn count(n: u64, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
+/// Duración corta para humanos: `0.4 s`, `12.0 s`, `3m 05s`, `2h 01m`.
+pub fn duration(elapsed: std::time::Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < 60 {
+        format!("{:.1} s", elapsed.as_secs_f64())
+    } else if seconds < 3600 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60)
+    }
+}
+
+/// Recorta `text` por la izquierda para que quepa en `width` caracteres: de una ruta larga
+/// interesa el final (el fichero), no el principio.
+pub fn fit_left(text: &str, width: usize) -> String {
+    let count = text.chars().count();
+    if count <= width {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let tail: String = text.chars().skip(count - (width - 1)).collect();
+    format!("…{tail}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,5 +94,28 @@ mod tests {
         assert_eq!(bytes(512), "512 B");
         assert_eq!(bytes(1536), "1.5 KiB");
         assert_eq!(bytes(20 * 1024 * 1024), "20.0 MiB");
+    }
+
+    #[test]
+    fn counts_with_plurals() {
+        assert_eq!(count(0, "file"), "0 files");
+        assert_eq!(count(1, "file"), "1 file");
+        assert_eq!(count(2, "link"), "2 links");
+    }
+
+    #[test]
+    fn formats_durations() {
+        use std::time::Duration;
+        assert_eq!(duration(Duration::from_millis(400)), "0.4 s");
+        assert_eq!(duration(Duration::from_secs(185)), "3m 05s");
+        assert_eq!(duration(Duration::from_secs(7260)), "2h 01m");
+    }
+
+    #[test]
+    fn fits_long_paths_keeping_the_end() {
+        assert_eq!(fit_left("/home/alice", 20), "/home/alice");
+        assert_eq!(fit_left("/home/alice/ñandú.txt", 10), "…ñandú.txt");
+        assert_eq!(fit_left("/home/alice/ñandú.txt", 10).chars().count(), 10);
+        assert_eq!(fit_left("abc", 0), "");
     }
 }

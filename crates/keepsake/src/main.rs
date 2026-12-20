@@ -1,16 +1,18 @@
 mod format;
+mod live;
 mod passphrase;
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Timestamp};
-use ks_repo::{BackupOptions, Exclusions, LocalBackend, Repository};
+use ks_repo::{BackupOptions, BackupProgress, BackupSummary, Exclusions, LocalBackend, Repository};
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
 #[derive(Debug, Parser)]
@@ -60,6 +62,9 @@ enum Command {
         threads: Option<NonZeroUsize>,
         #[command(flatten)]
         exclude: ExcludeArgs,
+        /// Print the summary as one JSON object on stdout, for scripts. No live progress.
+        #[arg(long)]
+        json: bool,
     },
     /// List the snapshots in the repository.
     Snapshots,
@@ -211,6 +216,81 @@ fn open(cli: &Cli) -> Result<Repository, String> {
     Ok(repo)
 }
 
+fn short_id(id: Option<ks_core::ObjectId>) -> String {
+    id.map(|id| id.to_hex()[..8].to_owned()).unwrap_or_default()
+}
+
+fn backup_text(summary: &BackupSummary, elapsed: std::time::Duration) -> String {
+    let parent = match summary.parent {
+        Some(_) => format!(", compared with {}", short_id(summary.parent)),
+        None => ", no previous backup to compare with".to_owned(),
+    };
+    let files = summary.file_changes;
+    let dirs = summary.dir_changes;
+    let read_files = summary.files - summary.cached_files;
+    let written = &summary.written;
+    [
+        format!("snapshot {} saved{parent}", short_id(summary.snapshot)),
+        format!(
+            "files:    {} new, {} changed, {} unchanged",
+            files.new, files.changed, files.unchanged
+        ),
+        format!(
+            "folders:  {} new, {} changed, {} unchanged",
+            dirs.new, dirs.changed, dirs.unchanged
+        ),
+        format!(
+            "other:    {}, {} excluded",
+            format::count(summary.symlinks, "link"),
+            summary.excluded
+        ),
+        format!(
+            "read:     {} from {}, {} not read (unchanged since the last backup)",
+            format::bytes(summary.bytes_read),
+            format::count(read_files, "file"),
+            format::count(summary.cached_files, "file")
+        ),
+        format!(
+            "added:    {} of new data, {} stored in {}",
+            format::bytes(written.new_plain_bytes),
+            format::bytes(written.stored_bytes),
+            format::count(written.packs, "pack")
+        ),
+        format!("took:     {}", format::duration(elapsed)),
+    ]
+    .join("\n")
+}
+
+fn backup_json(summary: &BackupSummary, elapsed: std::time::Duration) -> String {
+    let changes = |changes: ks_repo::Changes, total: u64| {
+        serde_json::json!({
+            "total": total,
+            "new": changes.new,
+            "changed": changes.changed,
+            "unchanged": changes.unchanged,
+        })
+    };
+    let mut files = changes(summary.file_changes, summary.files);
+    files["not_read"] = summary.cached_files.into();
+    serde_json::json!({
+        "snapshot": summary.snapshot.map(|id| id.to_hex()),
+        "parent": summary.parent.map(|id| id.to_hex()),
+        "files": files,
+        "dirs": changes(summary.dir_changes, summary.dirs),
+        "symlinks": summary.symlinks,
+        "excluded": summary.excluded,
+        "bytes_read": summary.bytes_read,
+        "bytes_not_read": summary.bytes_cached,
+        "data_added": summary.written.new_plain_bytes,
+        "data_stored": summary.written.stored_bytes,
+        "packs": summary.written.packs,
+        "seconds": elapsed.as_secs_f64(),
+        "warnings": summary.warnings,
+        "notes": summary.notes,
+    })
+    .to_string()
+}
+
 fn run(cli: Cli) -> Result<ExitCode, String> {
     let mut out = std::io::stdout().lock();
     let print_error = |error: std::io::Error| format!("cannot write the output: {error}");
@@ -246,6 +326,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             host,
             threads,
             exclude,
+            json,
         } => {
             // Las reglas se comprueban antes de pedir la frase: un patrón mal escrito no debería
             // costar teclearla para nada.
@@ -255,36 +336,39 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 Some(host) => host.clone(),
                 None => gethostname::gethostname().to_string_lossy().into_owned(),
             };
+            // El progreso solo se pinta si alguien lo ve: ni en un fichero de registro ni para
+            // un script que lee el JSON.
+            let progress = Arc::new(BackupProgress::new());
+            let live = (!json && std::io::stderr().is_terminal())
+                .then(|| live::Live::start(progress.clone()));
             let options = BackupOptions {
                 hostname,
                 tags: tags.clone(),
                 time: now()?,
                 threads: *threads,
                 exclusions,
-                progress: None,
+                progress: Some(progress),
             };
-            let summary =
-                ks_repo::backup(&mut repo, paths, options).map_err(|error| error.to_string())?;
+            let started = Instant::now();
+            let result = ks_repo::backup(&mut repo, paths, options);
+            if let Some(live) = live {
+                live.finish();
+            }
+            let summary = result.map_err(|error| error.to_string())?;
+            let elapsed = started.elapsed();
             print_cache_warnings(&mut repo);
+            for note in &summary.notes {
+                eprintln!("note: {note}");
+            }
             for warning in &summary.warnings {
                 eprintln!("warning: {warning}");
             }
-            let snapshot = summary.snapshot.map(|id| id.to_hex()).unwrap_or_default();
-            writeln!(
-                out,
-                "snapshot {} saved: {} files ({} unchanged), {} folders, {} links, {} excluded, {} read, {} new ({} stored in {} packs)",
-                &snapshot[..snapshot.len().min(8)],
-                summary.files,
-                summary.cached_files,
-                summary.dirs,
-                summary.symlinks,
-                summary.excluded,
-                format::bytes(summary.bytes_read),
-                format::bytes(summary.written.new_plain_bytes),
-                format::bytes(summary.written.stored_bytes),
-                summary.written.packs,
-            )
-            .map_err(print_error)?;
+            let report = if *json {
+                backup_json(&summary, elapsed)
+            } else {
+                backup_text(&summary, elapsed)
+            };
+            writeln!(out, "{report}").map_err(print_error)?;
             if !summary.warnings.is_empty() {
                 return Ok(ExitCode::from(EXIT_PARTIAL));
             }

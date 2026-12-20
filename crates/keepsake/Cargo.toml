@@ -15,8 +15,10 @@ ks-repo.workspace = true
 clap.workspace = true
 gethostname.workspace = true
 rpassword.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]
