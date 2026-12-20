@@ -584,6 +584,12 @@ mod tests {
 
     #[test]
     #[ignore = "needs an S3 server: scripts/s3-test.sh"]
+    fn satisfies_the_lock_contract() {
+        crate::lock::tests::contract(std::sync::Arc::new(test_backend()));
+    }
+
+    #[test]
+    #[ignore = "needs an S3 server: scripts/s3-test.sh"]
     fn concurrent_puts_of_the_same_object_leave_exactly_one() {
         let backend = test_backend();
         let object = ObjectRef::Lock(ks_core::ObjectId::of_stored(b"race"));

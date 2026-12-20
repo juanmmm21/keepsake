@@ -1256,6 +1256,14 @@ mod tests {
 
     #[test]
     #[ignore = "needs an SFTP server: scripts/sftp-test.sh"]
+    fn sftp_satisfies_the_lock_contract() {
+        crate::lock::tests::contract(std::sync::Arc::new(
+            SftpBackend::connect(&test_config()).unwrap(),
+        ));
+    }
+
+    #[test]
+    #[ignore = "needs an SFTP server: scripts/sftp-test.sh"]
     fn sftp_concurrent_puts_of_the_same_object_leave_exactly_one() {
         let backend = SftpBackend::connect(&test_config()).unwrap();
         let object = ObjectRef::Lock(ks_core::ObjectId::of_stored(b"race"));
