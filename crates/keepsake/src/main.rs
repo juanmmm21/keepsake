@@ -12,15 +12,29 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Timestamp};
-use ks_repo::{BackupOptions, BackupProgress, BackupSummary, Exclusions, LocalBackend, Repository};
+use ks_repo::{
+    Backend, BackupOptions, BackupProgress, BackupSummary, Exclusions, LocalBackend, Repository,
+    S3Backend, S3Config,
+};
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
 #[derive(Debug, Parser)]
 #[command(name = "keepsake", version, about)]
 struct Cli {
-    /// Repository location (a local folder).
+    /// Repository location: a local folder, or an S3-compatible bucket as
+    /// s3:https://backup.example.com/example-bucket[/prefix]. S3 credentials come from the
+    /// standard AWS environment (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_PROFILE...).
     #[arg(short, long, env = "KEEPSAKE_REPOSITORY", global = true)]
-    repo: Option<PathBuf>,
+    repo: Option<OsString>,
+
+    /// Signing region for S3. Defaults to AWS_REGION or AWS_DEFAULT_REGION, then us-east-1.
+    #[arg(long, env = "KEEPSAKE_S3_REGION", global = true)]
+    s3_region: Option<String>,
+
+    /// Address the bucket as https://bucket.endpoint/ instead of https://endpoint/bucket/.
+    /// Path style, the default, is the one every S3-compatible service understands.
+    #[arg(long, env = "KEEPSAKE_S3_VIRTUAL_HOST", global = true)]
+    s3_virtual_host: bool,
 
     /// File holding the passphrase, readable only by its owner. Without it, keepsake asks on
     /// the terminal. The passphrase itself is never accepted as an argument.
@@ -166,11 +180,23 @@ fn passphrase(cli: &Cli, confirm: bool) -> Result<Passphrase, String> {
     }
 }
 
-fn backend(cli: &Cli) -> Result<Box<LocalBackend>, String> {
-    cli.repo
+fn backend(cli: &Cli) -> Result<Box<dyn Backend>, String> {
+    let repo = cli
+        .repo
         .as_ref()
-        .map(|path| Box::new(LocalBackend::new(path)))
-        .ok_or_else(|| "no repository given: use --repo or KEEPSAKE_REPOSITORY".to_owned())
+        .ok_or_else(|| "no repository given: use --repo or KEEPSAKE_REPOSITORY".to_owned())?;
+    // Una carpeta local que empiece por «s3:» se puede dar como ./s3:...
+    match repo.to_str() {
+        Some(url) if url.starts_with(ks_repo::s3::URL_SCHEME) => {
+            let mut config = S3Config::from_url(url).map_err(|error| error.to_string())?;
+            config.region = cli.s3_region.clone();
+            config.virtual_host_style = cli.s3_virtual_host;
+            Ok(Box::new(
+                S3Backend::new(&config).map_err(|error| error.to_string())?,
+            ))
+        }
+        _ => Ok(Box::new(LocalBackend::new(repo))),
+    }
 }
 
 fn default_cache_root() -> Option<PathBuf> {
