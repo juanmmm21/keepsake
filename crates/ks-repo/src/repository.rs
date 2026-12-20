@@ -6,8 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ks_core::{
-    BlobType, ChunkerParams, FilesCache, Index, IndexFile, KdfParams, KeyFile, MasterKey, ObjectId,
-    Passphrase, RepoConfig, Snapshot, Tree, decode_blob, encode_blob,
+    BlobType, ChunkerParams, EncodedBlob, FilesCache, Index, IndexFile, KdfParams, KeyFile,
+    MasterKey, ObjectId, Passphrase, PendingDeletion, RepoConfig, Snapshot, Tree, decode_blob,
+    encode_blob,
 };
 
 use crate::backend::{Backend, BackendError};
@@ -40,6 +41,8 @@ pub struct Repository {
     cache: Option<Cache>,
     /// Problemas de la caché local: no cortan nada (se tira del almacén), pero se avisan.
     cache_warnings: Vec<String>,
+    /// Otras cosas que no cortan nada pero conviene saber (un borrado pendiente ilegible).
+    notes: Vec<String>,
 }
 
 impl Repository {
@@ -54,6 +57,7 @@ impl Repository {
             pending: HashSet::new(),
             cache: None,
             cache_warnings: Vec::new(),
+            notes: Vec::new(),
         }
     }
 
@@ -130,8 +134,38 @@ impl Repository {
         Ok(repository)
     }
 
+    /// Carga los índices. Los paquetes que un prune ya marcó para borrar quedan solo para leer
+    /// (ver [`Index`]); un borrado pendiente ilegible se avisa y no corta nada: el prune que lo
+    /// remate vuelve a comprobar lo que usa cada copia antes de borrar.
     fn load_index(&mut self) -> RepoResult<()> {
+        let mut doomed = HashSet::new();
+        for (id, deletion) in self.pending_deletions()? {
+            match deletion {
+                Ok(deletion) => doomed.extend(deletion.packs),
+                Err(error) => self.notes.push(format!(
+                    "pending deletion {} skipped, a prune will check it again: {error}",
+                    &id.to_hex()[..8]
+                )),
+            }
+        }
+        let mut index = Index::with_doomed_packs(doomed);
+        for (_, file) in self.load_index_files()? {
+            index.insert_file(&file);
+        }
+        self.index = index;
+        Ok(())
+    }
+
+    /// Vuelve a leer los índices del almacén (los de la caché, si están), para quien acaba de
+    /// cambiarlos.
+    pub(crate) fn reload_index(&mut self) -> RepoResult<()> {
+        self.load_index()
+    }
+
+    /// Todos los `index/` con su contenido, autenticado.
+    pub(crate) fn load_index_files(&mut self) -> RepoResult<Vec<(ObjectId, IndexFile)>> {
         let mut listed = HashSet::new();
+        let mut files = Vec::new();
         for object in self.backend.list(ObjectKind::Index)? {
             let Some(id) = object.id() else { continue };
             listed.insert(id);
@@ -144,10 +178,63 @@ impl Repository {
                     file
                 }
             };
-            self.index.insert_file(&file);
+            files.push((id, file));
         }
         self.drop_stale_cached_indexes(&listed);
-        Ok(())
+        files.sort_by_key(|(id, _)| *id);
+        Ok(files)
+    }
+
+    /// Los `deletions/` del almacén, cada uno abierto o con el error que dio.
+    pub(crate) fn pending_deletions(
+        &self,
+    ) -> RepoResult<Vec<(ObjectId, RepoResult<PendingDeletion>)>> {
+        let mut found = Vec::new();
+        for object in self.backend.list(ObjectKind::Deletion)? {
+            let Some(id) = object.id() else { continue };
+            let opened = self
+                .backend
+                .get(&object, None)
+                .map_err(RepoError::from)
+                .and_then(|bytes| Ok(PendingDeletion::open(&self.key, &id, &bytes)?));
+            found.push((id, opened));
+        }
+        found.sort_by_key(|(id, _)| *id);
+        Ok(found)
+    }
+
+    /// Escribe un índice entero (el prune, al reescribir los que nombran paquetes que se van).
+    pub(crate) fn put_index(&mut self, file: &IndexFile) -> RepoResult<ObjectId> {
+        let stored = file.seal(&self.key)?;
+        match self
+            .backend
+            .put(&ObjectRef::Index(stored.id), &stored.bytes)
+        {
+            Ok(()) | Err(BackendError::AlreadyExists { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.cache_index(&stored.id, &stored.bytes);
+        Ok(stored.id)
+    }
+
+    /// Mete en un paquete nuevo un trozo ya cifrado, sin mirar si estaba (el prune decide).
+    pub(crate) fn write_encoded_blob(
+        &mut self,
+        blob: EncodedBlob,
+        plain_len: u64,
+    ) -> RepoResult<()> {
+        let written = self.write_blob(blob, plain_len);
+        self.absorb_written();
+        written
+    }
+
+    pub(crate) fn backend(&self) -> &dyn Backend {
+        self.backend.as_ref()
+    }
+
+    /// Avisos que no son de la caché; quedan vacíos tras leerlos.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
     }
 
     /// El índice desde la caché, autenticado igual que si viniera del almacén. Uno dañado se

@@ -12,6 +12,7 @@ pub enum ObjectRef {
     Index(ObjectId),
     Snapshot(ObjectId),
     Lock(ObjectId),
+    Deletion(ObjectId),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -21,12 +22,13 @@ pub struct LayoutError {
 }
 
 /// Carpetas que se listan para encontrar objetos, con el tipo que guardan.
-pub const LISTED_DIRS: [(&str, ObjectKind); 5] = [
+pub const LISTED_DIRS: [(&str, ObjectKind); 6] = [
     ("keys", ObjectKind::Key),
     ("data", ObjectKind::Pack),
     ("index", ObjectKind::Index),
     ("snapshots", ObjectKind::Snapshot),
     ("locks", ObjectKind::Lock),
+    ("deletions", ObjectKind::Deletion),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,6 +39,7 @@ pub enum ObjectKind {
     Index,
     Snapshot,
     Lock,
+    Deletion,
 }
 
 impl ObjectRef {
@@ -48,6 +51,7 @@ impl ObjectRef {
             Self::Index(_) => ObjectKind::Index,
             Self::Snapshot(_) => ObjectKind::Snapshot,
             Self::Lock(_) => ObjectKind::Lock,
+            Self::Deletion(_) => ObjectKind::Deletion,
         }
     }
 
@@ -58,7 +62,8 @@ impl ObjectRef {
             | Self::Pack(id)
             | Self::Index(id)
             | Self::Snapshot(id)
-            | Self::Lock(id) => Some(*id),
+            | Self::Lock(id)
+            | Self::Deletion(id) => Some(*id),
         }
     }
 
@@ -70,6 +75,7 @@ impl ObjectRef {
             Self::Index(id) => format!("index/{id}"),
             Self::Snapshot(id) => format!("snapshots/{id}"),
             Self::Lock(id) => format!("locks/{id}"),
+            Self::Deletion(id) => format!("deletions/{id}"),
         }
     }
 
@@ -87,6 +93,7 @@ impl ObjectRef {
             ["index", id] => Ok(Self::Index(parse_id(id)?)),
             ["snapshots", id] => Ok(Self::Snapshot(parse_id(id)?)),
             ["locks", id] => Ok(Self::Lock(parse_id(id)?)),
+            ["deletions", id] => Ok(Self::Deletion(parse_id(id)?)),
             ["data", shard, id] => {
                 let id = parse_id(id)?;
                 if id.shard() == *shard {
@@ -124,6 +131,7 @@ mod tests {
             ObjectRef::Index(id),
             ObjectRef::Snapshot(id),
             ObjectRef::Lock(id),
+            ObjectRef::Deletion(id),
         ] {
             assert_eq!(ObjectRef::parse(&object.path()).unwrap(), object);
         }
