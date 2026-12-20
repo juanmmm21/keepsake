@@ -2,6 +2,7 @@ mod format;
 mod passphrase;
 
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -53,6 +54,9 @@ enum Command {
         /// Host name stored in the snapshot (defaults to this machine's).
         #[arg(long)]
         host: Option<String>,
+        /// Threads that read, chunk, compress and encrypt files (defaults to one per CPU core).
+        #[arg(long, env = "KEEPSAKE_THREADS")]
+        threads: Option<NonZeroUsize>,
     },
     /// List the snapshots in the repository.
     Snapshots,
@@ -182,7 +186,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             )
             .map_err(print_error)?;
         }
-        Command::Backup { paths, tags, host } => {
+        Command::Backup {
+            paths,
+            tags,
+            host,
+            threads,
+        } => {
             let mut repo = open(&cli)?;
             let hostname = match host {
                 Some(host) => host.clone(),
@@ -192,7 +201,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 hostname,
                 tags: tags.clone(),
                 time: now()?,
-                threads: None,
+                threads: *threads,
             };
             let summary =
                 ks_repo::backup(&mut repo, paths, options).map_err(|error| error.to_string())?;
