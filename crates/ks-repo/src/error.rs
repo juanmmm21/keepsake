@@ -62,6 +62,10 @@ pub enum RepoError {
     #[error("lost the repository lock ({reason}), stopping so that nothing is written without it")]
     LockLost { reason: String },
 
+    /// Quitar instantáneas o datos solo se hace con el repositorio para uno solo.
+    #[error("{action} needs an exclusive lock on the repository")]
+    NeedsExclusiveLock { action: &'static str },
+
     #[error("could not start the thread that refreshes the repository lock: {0}")]
     LockThread(std::io::Error),
 

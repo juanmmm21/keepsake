@@ -14,6 +14,7 @@ use crate::backend::{Backend, BackendError};
 use crate::cache::Cache;
 use crate::error::{RepoError, RepoResult};
 use crate::layout::{ObjectKind, ObjectRef};
+use crate::lock::{LockKind, RepoLock};
 use crate::packer::{Packer, Uploader, WriteStats, write_stats};
 
 /// Préstamos separados del repositorio para escribir desde varios hilos: el almacén, la clave y
@@ -406,6 +407,28 @@ impl Repository {
         Ok(snapshots)
     }
 
+    /// Quita instantáneas: solo `snapshots/<id>`, sus trozos siguen ahí hasta un prune. Exige el
+    /// bloqueo exclusivo, que se mira antes de cada borrado, y avisa de cada una que quita (si
+    /// algo falla a mitad, las anteriores ya no están). Una que ya no estaba cuenta como quitada.
+    pub fn forget(
+        &self,
+        ids: &[ObjectId],
+        lock: &RepoLock,
+        on_removed: &mut dyn FnMut(&ObjectId),
+    ) -> RepoResult<()> {
+        if lock.kind() != LockKind::Exclusive {
+            return Err(RepoError::NeedsExclusiveLock { action: "forget" });
+        }
+        for id in ids {
+            lock.check()?;
+            match self.backend.delete(&ObjectRef::Snapshot(*id)) {
+                Ok(()) | Err(BackendError::NotFound { .. }) => on_removed(id),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// `latest` o el principio del id en hexadecimal, siempre que solo encaje una.
     pub fn find_snapshot(&self, query: &str) -> RepoResult<(ObjectId, Snapshot)> {
         let mut snapshots = self.snapshots()?;
@@ -612,5 +635,53 @@ mod tests {
                 .iter()
                 .all(|id| reopened.index().contains(BlobType::Data, id))
         );
+    }
+
+    #[test]
+    fn forget_removes_only_snapshots_and_needs_an_exclusive_lock() {
+        let backend = std::sync::Arc::new(MemoryBackend::new());
+        let mut repo =
+            Repository::init(Box::new(backend.clone()), &passphrase(), FAST, SMALL, 1).unwrap();
+        let tree = repo.save_blob(BlobType::Tree, b"tree").unwrap();
+        let ids: Vec<ObjectId> = (0..3)
+            .map(|sec| {
+                let snapshot = Snapshot::new(
+                    Timestamp { sec, nsec: 0 },
+                    "host".into(),
+                    vec![],
+                    vec![],
+                    tree,
+                );
+                repo.save_snapshot(&snapshot).unwrap()
+            })
+            .collect();
+        let packs = backend.list(ObjectKind::Pack).unwrap();
+
+        let shared = repo.lock(LockKind::Shared, "host").unwrap();
+        assert!(matches!(
+            repo.forget(&ids[..1], &shared, &mut |_| {}),
+            Err(RepoError::NeedsExclusiveLock { .. })
+        ));
+        shared.release().unwrap();
+        assert_eq!(repo.snapshots().unwrap().len(), 3);
+
+        let exclusive = repo.lock(LockKind::Exclusive, "host").unwrap();
+        let mut removed = Vec::new();
+        // El segundo id repetido ya no está: cuenta como quitado, no es un error.
+        repo.forget(&[ids[0], ids[1], ids[1]], &exclusive, &mut |id| {
+            removed.push(*id)
+        })
+        .unwrap();
+        exclusive.release().unwrap();
+        assert_eq!(removed, [ids[0], ids[1], ids[1]]);
+        let left: Vec<ObjectId> = repo
+            .snapshots()
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(left, [ids[2]]);
+        assert_eq!(backend.list(ObjectKind::Pack).unwrap(), packs);
+        assert_eq!(repo.read_blob(BlobType::Tree, &tree).unwrap(), b"tree");
     }
 }
