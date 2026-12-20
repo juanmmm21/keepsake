@@ -2,10 +2,10 @@
 //! generado, comparando bytes y metadatos de lo restaurado con el original.
 
 // Fichero de pruebas: las funciones auxiliares fuera de `#[test]` también pueden abortar.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Permissions};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -16,12 +16,28 @@ use std::time::{Duration, UNIX_EPOCH};
 struct Env {
     _dir: tempfile::TempDir,
     root: PathBuf,
-    repo: PathBuf,
+    repo: OsString,
     password: PathBuf,
     cache: PathBuf,
 }
 
 impl Env {
+    /// Un repositorio en un bucket S3 compatible: `scripts/s3-test.sh` levanta el servidor y da
+    /// `KEEPSAKE_TEST_S3_URL` y las credenciales. Cada prueba usa su propio prefijo.
+    fn on_s3() -> Self {
+        let mut env = Self::new();
+        let base = std::env::var("KEEPSAKE_TEST_S3_URL")
+            .expect("KEEPSAKE_TEST_S3_URL (run scripts/s3-test.sh)");
+        let unique = env
+            .root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "");
+        env.repo = OsString::from(format!("{base}/e2e-{unique}"));
+        env
+    }
+
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
@@ -29,7 +45,7 @@ impl Env {
         fs::write(&password, "a long test passphrase\n").unwrap();
         fs::set_permissions(&password, Permissions::from_mode(0o600)).unwrap();
         Self {
-            repo: root.join("repo"),
+            repo: root.join("repo").into_os_string(),
             cache: root.join("cache"),
             root,
             password,
@@ -232,7 +248,41 @@ fn make_writable(root: &Path) {
 
 #[test]
 fn backup_and_restore_round_trip() {
-    let env = Env::new();
+    round_trip(&Env::new());
+}
+
+#[test]
+#[ignore = "needs an S3 server: scripts/s3-test.sh"]
+fn backup_and_restore_round_trip_on_s3() {
+    let env = Env::on_s3();
+    let original = round_trip(&env);
+    // Sin caché, todo (índices, árboles, paquetes) sale del bucket.
+    let target = env.root.join("restore-no-cache");
+    env.ok(&[
+        os("--no-cache"),
+        os("restore"),
+        os("latest"),
+        os("--target"),
+        target.as_os_str(),
+    ]);
+    let src = env.root.join("src");
+    let restored = restored_path(&target, &src);
+    assert_eq!(snapshot_of(&restored), original);
+    make_writable(&restored);
+}
+
+#[test]
+fn malformed_s3_urls_fail_before_asking_anything() {
+    let mut env = Env::new();
+    env.repo = OsString::from("s3:https://backup.example.com");
+    let output = env.keepsake(&[os("snapshots")]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("has no bucket"), "{stderr}");
+}
+
+/// Devuelve cómo era el árbol copiado, antes de abrirle los permisos para poder borrarlo.
+fn round_trip(env: &Env) -> BTreeMap<Vec<u8>, Entry> {
     let src = env.root.join("src");
     fs::create_dir(&src).unwrap();
     build_source(&src);
@@ -287,6 +337,7 @@ fn backup_and_restore_round_trip() {
 
     make_writable(&src);
     make_writable(&restored);
+    original
 }
 
 #[test]
@@ -298,7 +349,7 @@ fn an_edited_file_only_uploads_what_changed() {
     fs::write(src.join("large.bin"), &content).unwrap();
     env.ok(&[os("init")]);
     env.ok(&[os("backup"), src.as_os_str()]);
-    let size_before = dir_size(&env.repo);
+    let size_before = dir_size(Path::new(&env.repo));
 
     content.splice(
         4_000_000..4_000_000,
@@ -306,7 +357,7 @@ fn an_edited_file_only_uploads_what_changed() {
     );
     fs::write(src.join("large.bin"), &content).unwrap();
     env.ok(&[os("backup"), src.as_os_str()]);
-    let growth = dir_size(&env.repo) - size_before;
+    let growth = dir_size(Path::new(&env.repo)) - size_before;
     assert!(
         growth < 4 * 1024 * 1024,
         "an 8 MiB file grew the repository by {growth} bytes"
@@ -502,7 +553,7 @@ fn wrong_passphrase_and_tampered_packs_fail_loudly() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("passphrase"));
 
-    for shard in fs::read_dir(env.repo.join("data")).unwrap() {
+    for shard in fs::read_dir(Path::new(&env.repo).join("data")).unwrap() {
         for pack in fs::read_dir(shard.unwrap().path()).unwrap() {
             let path = pack.unwrap().path();
             let mut bytes = fs::read(&path).unwrap();
@@ -528,7 +579,7 @@ fn the_passphrase_file_must_be_private() {
     let output = env.keepsake(&[os("init")]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("chmod 600"));
-    assert!(!env.repo.join("config").exists());
+    assert!(!Path::new(&env.repo).join("config").exists());
 }
 
 fn dir_size(path: &Path) -> u64 {
