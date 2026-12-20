@@ -14,16 +14,18 @@ use clap::{Parser, Subcommand};
 use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Timestamp};
 use ks_repo::{
     Backend, BackupOptions, BackupProgress, BackupSummary, Exclusions, LocalBackend, Repository,
-    S3Backend, S3Config,
+    S3Backend, S3Config, SftpBackend, SftpConfig,
 };
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
 #[derive(Debug, Parser)]
 #[command(name = "keepsake", version, about)]
 struct Cli {
-    /// Repository location: a local folder, or an S3-compatible bucket as
-    /// s3:https://backup.example.com/example-bucket[/prefix]. S3 credentials come from the
-    /// standard AWS environment (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_PROFILE...).
+    /// Repository location: a local folder; an SFTP server as
+    /// sftp://user@backup.example.com[:port]/path or sftp:user@backup.example.com:path; or an
+    /// S3-compatible bucket as s3:https://backup.example.com/example-bucket[/prefix]. S3
+    /// credentials come from the standard AWS environment (AWS_ACCESS_KEY_ID,
+    /// AWS_SECRET_ACCESS_KEY, AWS_PROFILE...).
     #[arg(short, long, env = "KEEPSAKE_REPOSITORY", global = true)]
     repo: Option<OsString>,
 
@@ -35,6 +37,16 @@ struct Cli {
     /// Path style, the default, is the one every S3-compatible service understands.
     #[arg(long, env = "KEEPSAKE_S3_VIRTUAL_HOST", global = true)]
     s3_virtual_host: bool,
+
+    /// SSH private key for SFTP, without a passphrase. Without it, keepsake uses the SSH agent,
+    /// then ~/.ssh/id_ed25519, id_ecdsa and id_rsa. Keys with a passphrase go in the agent.
+    #[arg(long, env = "KEEPSAKE_SFTP_KEY", global = true)]
+    sftp_key: Option<PathBuf>,
+
+    /// known_hosts file with the SFTP server's key. Defaults to ~/.ssh/known_hosts and
+    /// /etc/ssh/ssh_known_hosts. Unknown or changed server keys are always refused.
+    #[arg(long, env = "KEEPSAKE_SFTP_KNOWN_HOSTS", global = true)]
+    sftp_known_hosts: Option<PathBuf>,
 
     /// File holding the passphrase, readable only by its owner. Without it, keepsake asks on
     /// the terminal. The passphrase itself is never accepted as an argument.
@@ -185,8 +197,16 @@ fn backend(cli: &Cli) -> Result<Box<dyn Backend>, String> {
         .repo
         .as_ref()
         .ok_or_else(|| "no repository given: use --repo or KEEPSAKE_REPOSITORY".to_owned())?;
-    // Una carpeta local que empiece por «s3:» se puede dar como ./s3:...
+    // Una carpeta local que empiece por «s3:» o «sftp:» se puede dar como ./s3:...
     match repo.to_str() {
+        Some(url) if url.starts_with(ks_repo::sftp::URL_SCHEME) => {
+            let mut config = SftpConfig::from_url(url).map_err(|error| error.to_string())?;
+            config.key = cli.sftp_key.clone();
+            config.known_hosts = cli.sftp_known_hosts.clone();
+            Ok(Box::new(
+                SftpBackend::connect(&config).map_err(|error| error.to_string())?,
+            ))
+        }
         Some(url) if url.starts_with(ks_repo::s3::URL_SCHEME) => {
             let mut config = S3Config::from_url(url).map_err(|error| error.to_string())?;
             config.region = cli.s3_region.clone();
