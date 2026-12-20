@@ -18,8 +18,46 @@ pub enum RepoError {
     #[error("{location} is not a keepsake repository: it has no config")]
     NotARepository { location: String },
 
-    #[error("no key file in {location} opens with this passphrase")]
-    WrongPassphrase { location: String },
+    #[error(
+        "no key file in {location} opens with this passphrase{}",
+        if *unreadable == 0 { String::new() } else { format!(" ({unreadable} key files could not be read)") }
+    )]
+    WrongPassphrase { location: String, unreadable: usize },
+
+    #[error("no key file in the repository matches {query:?}")]
+    KeyNotFound { query: String },
+
+    #[error("{query:?} matches several key files, give more characters of the id")]
+    AmbiguousKey { query: String },
+
+    /// La clave con la que se abrió no se quita: así nunca se queda el repositorio sin
+    /// ninguna que se sepa que abre.
+    #[error("key file {id} is the one this passphrase opens; to replace it use `key passwd`")]
+    KeyInUse { id: ObjectId },
+
+    /// Lo escrito no se pudo volver a leer y abrir: se quita y nada cambia.
+    #[error("the new key file {id} could not be read back and opened: {reason}")]
+    KeyNotVerified { id: ObjectId, reason: String },
+
+    #[error("this key belongs to repository {expected}, not to the one at {location}")]
+    ForeignKey {
+        location: String,
+        expected: ObjectId,
+    },
+
+    #[error("the exported key does not open {location}: wrong passphrase for the exported key")]
+    ExportedKeyLocked { location: String },
+
+    /// El cambio de frase hizo lo importante (la nueva ya abre) pero la vieja sigue.
+    #[error(
+        "the new passphrase works (key file {new}), but the old key file {old} could not be \
+         removed: {source}; remove it with `key remove`"
+    )]
+    OldKeyKept {
+        new: ObjectId,
+        old: ObjectId,
+        source: Box<RepoError>,
+    },
 
     #[error("no snapshot matches {query:?}")]
     SnapshotNotFound { query: String },

@@ -32,6 +32,8 @@ pub struct Repository {
     /// Compartido con el hilo que renueva el bloqueo (`lock`).
     backend: Arc<dyn Backend>,
     key: MasterKey,
+    /// El `keys/<id>` con el que se abrió: `key remove` no lo quita nunca.
+    key_id: ObjectId,
     config: RepoConfig,
     index: Index,
     packer: Packer,
@@ -46,10 +48,16 @@ pub struct Repository {
 }
 
 impl Repository {
-    fn assemble(backend: Box<dyn Backend>, key: MasterKey, config: RepoConfig) -> Self {
+    fn assemble(
+        backend: Box<dyn Backend>,
+        key: MasterKey,
+        key_id: ObjectId,
+        config: RepoConfig,
+    ) -> Self {
         Self {
             backend: Arc::from(backend),
             key,
+            key_id,
             config,
             index: Index::new(),
             packer: Packer::new(),
@@ -78,9 +86,10 @@ impl Repository {
         let key = MasterKey::generate()?;
         let config = RepoConfig::new(chunker)?;
         let key_file = KeyFile::create(&key, passphrase, kdf, now_unix)?.to_bytes()?;
-        backend.put(&ObjectRef::Key(ObjectId::of_stored(&key_file)), &key_file)?;
+        let key_id = ObjectId::of_stored(&key_file);
+        backend.put(&ObjectRef::Key(key_id), &key_file)?;
         backend.put(&ObjectRef::Config, &config.seal(&key)?)?;
-        Ok(Self::assemble(backend, key, config))
+        Ok(Self::assemble(backend, key, key_id, config))
     }
 
     /// Abre el repositorio con la primera clave que abra la frase y descifre `config` (una
@@ -121,23 +130,38 @@ impl Repository {
             Err(error) => return Err(error.into()),
         };
         let mut opened = None;
+        let mut notes = Vec::new();
         for object in backend.list(ObjectKind::Key)? {
             let Some(id) = object.id() else { continue };
             let bytes = backend.get(&object, None)?;
-            let key = match KeyFile::from_stored(&id, &bytes)?
-                .unlock(passphrase, &format!("key file {id}"))
-            {
+            // Un fichero de clave dañado no impide abrir con otro que esté bien: se avisa.
+            let key_file = match KeyFile::from_stored(&id, &bytes) {
+                Ok(key_file) => key_file,
+                Err(error) => {
+                    notes.push(format!("skipped an unreadable key file: {error}"));
+                    continue;
+                }
+            };
+            let key = match key_file.unlock(passphrase, &format!("key file {id}")) {
                 Ok(key) => key,
                 Err(ks_core::Error::WrongPassphrase { .. }) => continue,
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    notes.push(format!("skipped an unreadable key file: {error}"));
+                    continue;
+                }
             };
             if let Ok(config) = RepoConfig::open(&key, &config_bytes) {
-                opened = Some((key, config));
+                opened = Some((key, id, config));
                 break;
             }
         }
-        let (key, config) = opened.ok_or(RepoError::WrongPassphrase { location })?;
-        Ok(Self::assemble(backend, key, config))
+        let (key, key_id, config) = opened.ok_or(RepoError::WrongPassphrase {
+            location,
+            unreadable: notes.len(),
+        })?;
+        let mut repository = Self::assemble(backend, key, key_id, config);
+        repository.notes = notes;
+        Ok(repository)
     }
 
     /// Carga los índices. Los paquetes que un prune ya marcó para borrar quedan solo para leer
@@ -338,6 +362,15 @@ impl Repository {
 
     pub(crate) fn shared_backend(&self) -> Arc<dyn Backend> {
         self.backend.clone()
+    }
+
+    /// El `keys/<id>` que abrió este repositorio con la frase dada.
+    pub fn key_id(&self) -> ObjectId {
+        self.key_id
+    }
+
+    pub(crate) fn set_key_id(&mut self, id: ObjectId) {
+        self.key_id = id;
     }
 
     pub(crate) fn key(&self) -> &MasterKey {
