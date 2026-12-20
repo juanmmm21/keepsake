@@ -404,6 +404,10 @@ fn round_trip(env: &Env) -> BTreeMap<Vec<u8>, Entry> {
     ]);
     assert!(!again.status.success());
 
+    // Ninguna orden deja su bloqueo atrás.
+    let unlocked = env.ok(&[os("unlock"), os("--all")]);
+    assert!(unlocked.contains("0 locks removed"), "{unlocked}");
+
     make_writable(&src);
     make_writable(&restored);
     original
@@ -703,4 +707,58 @@ fn the_upload_limit_paces_a_backup() {
         fs::read(restored_path(&target, &src.join("random.bin"))).unwrap(),
         generated(4 << 20, 7)
     );
+}
+
+#[test]
+fn a_locked_repository_refuses_backups_until_released() {
+    use ks_core::Passphrase;
+    use ks_repo::{LocalBackend, LockKind, Repository};
+
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("file"), b"content").unwrap();
+    env.ok(&[os("init")]);
+    env.ok(&[os("backup"), src.as_os_str()]);
+
+    let repo = Repository::open(
+        Box::new(LocalBackend::new(&env.repo)),
+        &Passphrase::new("a long test passphrase"),
+    )
+    .unwrap();
+    let host = gethostname::gethostname().to_string_lossy().into_owned();
+    let exclusive = repo.lock(LockKind::Exclusive, &host).unwrap();
+
+    let refused = env.keepsake(&[os("backup"), src.as_os_str()]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("exclusive lock"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("process {}", std::process::id())),
+        "{stderr}"
+    );
+    assert!(stderr.contains("keepsake unlock --all"), "{stderr}");
+    assert_eq!(env.ok(&[os("snapshots")]).lines().count(), 1);
+
+    // Un proceso vivo no cuenta como abandonado: `unlock` sin más no lo quita.
+    assert!(env.ok(&[os("unlock")]).contains("0 locks removed"));
+    let target = env.root.join("restore");
+    let refused = env.keepsake(&[
+        os("restore"),
+        os("latest"),
+        os("--target"),
+        target.as_os_str(),
+    ]);
+    assert!(!refused.status.success());
+    env.ok(&[
+        os("restore"),
+        os("latest"),
+        os("--no-lock"),
+        os("--target"),
+        target.as_os_str(),
+    ]);
+
+    exclusive.release().unwrap();
+    env.ok(&[os("backup"), src.as_os_str()]);
+    assert_eq!(env.ok(&[os("snapshots")]).lines().count(), 2);
 }

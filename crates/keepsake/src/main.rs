@@ -13,9 +13,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Timestamp};
 use ks_repo::{
-    Backend, BackupOptions, BackupProgress, BackupSummary, Exclusions, LocalBackend, Rate,
-    Repository, RetryEvent, RetryPolicy, RetryingBackend, S3Backend, S3Config, SftpBackend,
-    SftpConfig, ThrottledBackend,
+    Backend, BackupOptions, BackupProgress, BackupSummary, Exclusions, LocalBackend, LockKind,
+    Rate, RepoError, RepoLock, Repository, RetryEvent, RetryPolicy, RetryingBackend, S3Backend,
+    S3Config, SftpBackend, SftpConfig, ThrottledBackend,
 };
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
@@ -130,6 +130,18 @@ enum Command {
         /// Folder to restore into; it must not exist or be empty.
         #[arg(long)]
         target: PathBuf,
+        /// Do not lock the repository, for one that cannot be written to (a read-only copy).
+        /// A prune running at the same time could then remove data this restore needs.
+        #[arg(long)]
+        no_lock: bool,
+    },
+    /// Remove abandoned locks: not refreshed for 30 minutes, or left by a process of this
+    /// machine that no longer runs. Abandoned locks are also removed by any command that locks.
+    Unlock {
+        /// Remove every lock, including live ones and unreadable ones. Only when nothing else is
+        /// using the repository.
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -322,6 +334,36 @@ fn open(cli: &Cli) -> Result<Repository, String> {
     Ok(repo)
 }
 
+/// El nombre de verdad de este equipo, no el de `--host`: con él se reconocen los bloqueos de
+/// procesos de aquí que ya no existen.
+fn this_host() -> String {
+    gethostname::gethostname().to_string_lossy().into_owned()
+}
+
+fn lock(repo: &Repository, kind: LockKind) -> Result<RepoLock, String> {
+    let mut lock = repo.lock(kind, &this_host()).map_err(|error| match error {
+        RepoError::Locked { .. } => format!(
+            "{error}\nif none of them is running any more, they count as abandoned 30 minutes \
+             after their last refresh; to remove them now: keepsake unlock --all"
+        ),
+        error => error.to_string(),
+    })?;
+    for note in lock.take_notes() {
+        eprintln!("note: {note}");
+    }
+    Ok(lock)
+}
+
+/// Soltar el bloqueo al acabar bien no debería convertir el éxito en fallo: uno que se quede
+/// atrás estorba hasta que cuenta como abandonado, pero no rompe nada.
+fn release(lock: RepoLock) {
+    if let Err(error) = lock.release() {
+        eprintln!(
+            "note: could not remove the lock ({error}); it counts as abandoned after 30 minutes"
+        );
+    }
+}
+
 fn short_id(id: Option<ks_core::ObjectId>) -> String {
     id.map(|id| id.to_hex()[..8].to_owned()).unwrap_or_default()
 }
@@ -438,10 +480,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             // costar teclearla para nada.
             let exclusions = exclude.exclusions()?;
             let mut repo = open(&cli)?;
-            let hostname = match host {
-                Some(host) => host.clone(),
-                None => gethostname::gethostname().to_string_lossy().into_owned(),
-            };
+            let held = lock(&repo, LockKind::Shared)?;
+            let hostname = host.clone().unwrap_or_else(this_host);
             // El progreso solo se pinta si alguien lo ve: ni en un fichero de registro ni para
             // un script que lee el JSON.
             let progress = Arc::new(BackupProgress::new());
@@ -454,6 +494,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 threads: *threads,
                 exclusions,
                 progress: Some(progress),
+                lock: Some(held.monitor()),
             };
             let started = Instant::now();
             let result = ks_repo::backup(&mut repo, paths, options);
@@ -462,6 +503,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             let summary = result.map_err(|error| error.to_string())?;
             let elapsed = started.elapsed();
+            release(held);
             print_cache_warnings(&mut repo);
             for note in &summary.notes {
                 eprintln!("note: {note}");
@@ -524,8 +566,17 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 writeln!(out, "{line}").map_err(print_error)?;
             }
         }
-        Command::Restore { snapshot, target } => {
+        Command::Restore {
+            snapshot,
+            target,
+            no_lock,
+        } => {
             let repo = open(&cli)?;
+            let held = if *no_lock {
+                None
+            } else {
+                Some(lock(&repo, LockKind::Shared)?)
+            };
             let (id, snapshot) = repo
                 .find_snapshot(snapshot)
                 .map_err(|error| error.to_string())?;
@@ -542,12 +593,30 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 format::bytes(summary.bytes_written)
             )
             .map_err(print_error)?;
+            if let Some(held) = held {
+                release(held);
+            }
             if summary.ownership_skipped > 0 {
                 eprintln!(
                     "note: owner not restored on {} entries (only root can change it)",
                     summary.ownership_skipped
                 );
             }
+        }
+        Command::Unlock { all } => {
+            let repo = open(&cli)?;
+            let removed = repo
+                .unlock(&this_host(), *all)
+                .map_err(|error| error.to_string())?;
+            for line in &removed {
+                writeln!(out, "removed {line}").map_err(print_error)?;
+            }
+            writeln!(
+                out,
+                "{} removed",
+                format::count(removed.len() as u64, "lock")
+            )
+            .map_err(print_error)?;
         }
     }
     Ok(ExitCode::SUCCESS)
