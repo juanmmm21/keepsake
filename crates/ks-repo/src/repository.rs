@@ -142,6 +142,11 @@ impl Repository {
                     continue;
                 }
             };
+            // Ya abierto, el resto solo se lee para avisar de los dañados: comprobar su hash es
+            // barato y así el aviso no depende de en qué orden lista el almacén.
+            if opened.is_some() {
+                continue;
+            }
             let key = match key_file.unlock(passphrase, &format!("key file {id}")) {
                 Ok(key) => key,
                 Err(ks_core::Error::WrongPassphrase { .. }) => continue,
@@ -152,7 +157,6 @@ impl Repository {
             };
             if let Ok(config) = RepoConfig::open(&key, &config_bytes) {
                 opened = Some((key, id, config));
-                break;
             }
         }
         let (key, key_id, config) = opened.ok_or(RepoError::WrongPassphrase {
