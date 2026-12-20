@@ -90,6 +90,9 @@ impl Env {
             .env_remove("KEEPSAKE_PASSWORD_FILE")
             // Nunca la caché real de quien lance las pruebas.
             .env("KEEPSAKE_CACHE_DIR", &self.cache)
+            // Los periodos de `forget` se cuentan en la zona local: fija para que no dependa de
+            // dónde se lancen.
+            .env("TZ", "UTC")
             .output()
             .unwrap()
     }
@@ -761,4 +764,97 @@ fn a_locked_repository_refuses_backups_until_released() {
     exclusive.release().unwrap();
     env.ok(&[os("backup"), src.as_os_str()]);
     assert_eq!(env.ok(&[os("snapshots")]).lines().count(), 2);
+}
+
+#[test]
+fn forget_shows_its_plan_and_removes_only_with_apply() {
+    use ks_core::{Passphrase, Timestamp};
+    use ks_repo::{LocalBackend, Repository};
+
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("file"), b"content").unwrap();
+    env.ok(&[os("init")]);
+    env.ok(&[os("backup"), src.as_os_str()]);
+
+    // Copias antiguas con el mismo árbol: dos al día del 1 al 3 de marzo de 2026 (UTC), la del
+    // día 1 por la mañana con una etiqueta que se guarda.
+    let mut repo = Repository::open(
+        Box::new(LocalBackend::new(&env.repo)),
+        &Passphrase::new("a long test passphrase"),
+    )
+    .unwrap();
+    let (_, latest) = repo.find_snapshot("latest").unwrap();
+    let march_first_8h = 1_772_352_000;
+    for (offset, tags) in [
+        (0, vec!["yearly".to_owned()]),
+        (12 * 3600, vec![]),
+        (86_400, vec![]),
+        (86_400 + 12 * 3600, vec![]),
+        (2 * 86_400, vec![]),
+    ] {
+        let mut old = latest.clone();
+        old.time = Timestamp {
+            sec: march_first_8h + offset,
+            nsec: 0,
+        };
+        old.tags = tags;
+        repo.save_snapshot(&old).unwrap();
+    }
+    drop(repo);
+    assert_eq!(env.ok(&[os("snapshots")]).lines().count(), 6);
+
+    let refused = env.keepsake(&[os("forget")]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("no retention rule"));
+    let refused = env.keepsake(&[
+        os("forget"),
+        os("--keep-last"),
+        os("1"),
+        os("--group-by"),
+        os("disk"),
+    ]);
+    assert!(!refused.status.success());
+
+    let policy = [os("--keep-daily"), os("2"), os("--keep-tag"), os("yearly")];
+    let dry = env.ok(&[&[os("forget")][..], &policy].concat());
+    assert!(dry.contains("2026-03-03 08:00:00 +00:00  daily"), "{dry}");
+    assert!(dry.contains("[yearly]  tag yearly"), "{dry}");
+    assert!(
+        dry.contains("3 snapshots to keep, 3 to remove (dry run, nothing removed, add --apply"),
+        "{dry}"
+    );
+    assert_eq!(
+        dry.lines()
+            .filter(|line| line.contains("  remove  "))
+            .count(),
+        3
+    );
+    assert_eq!(env.ok(&[os("snapshots")]).lines().count(), 6);
+
+    let applied = env.ok(&[&[os("forget"), os("--apply")][..], &policy].concat());
+    assert!(
+        applied.contains("3 snapshots kept, 3 snapshots removed"),
+        "{applied}"
+    );
+    let left = env.ok(&[os("snapshots")]);
+    assert_eq!(left.lines().count(), 3, "{left}");
+    assert!(left.contains("2026-03-01 08:00"), "{left}");
+    assert!(left.contains("2026-03-03 08:00"), "{left}");
+
+    // Lo que queda se sigue restaurando y otra pasada ya no quita nada.
+    let target = env.root.join("restore");
+    env.ok(&[
+        os("restore"),
+        os("latest"),
+        os("--target"),
+        target.as_os_str(),
+    ]);
+    assert_eq!(
+        fs::read(restored_path(&target, &src.join("file"))).unwrap(),
+        b"content"
+    );
+    let again = env.ok(&[&[os("forget"), os("--apply")][..], &policy].concat());
+    assert!(again.contains("0 snapshots removed"), "{again}");
 }
