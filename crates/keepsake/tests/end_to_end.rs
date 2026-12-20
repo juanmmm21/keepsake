@@ -1155,3 +1155,59 @@ fn keys_are_added_replaced_exported_and_imported() {
         b"keys test"
     );
 }
+
+#[test]
+fn repair_index_brings_back_a_repository_that_lost_its_indexes() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir(&src).unwrap();
+    let data = generated(300 * 1024, 31);
+    fs::write(src.join("data.bin"), &data).unwrap();
+    env.ok(&[os("init")]);
+    env.ok(&[os("backup"), src.as_os_str()]);
+    let clean = env.ok(&[os("repair"), os("index")]);
+    assert!(clean.trim_end().ends_with("nothing to repair"), "{clean}");
+
+    // Se pierden todos los índices: la copia ya no se puede comprobar ni restaurar.
+    let index_dir = Path::new(&env.repo).join("index");
+    let lost: Vec<PathBuf> = fs::read_dir(&index_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(!lost.is_empty());
+    for path in &lost {
+        fs::remove_file(path).unwrap();
+    }
+    assert_eq!(env.keepsake(&[os("check")]).status.code(), Some(1));
+
+    let dry = env.ok(&[os("repair"), os("index"), os("--dry-run")]);
+    assert!(dry.contains("would write 1 new index"), "{dry}");
+    assert_eq!(fs::read_dir(&index_dir).unwrap().count(), 0);
+
+    let packs = packs_on_disk(Path::new(&env.repo));
+    let repaired = env.ok(&[os("repair"), os("index")]);
+    assert!(
+        repaired.contains(&format!("wrote 1 new index for {packs} packs and ")),
+        "{repaired}"
+    );
+    assert!(
+        repaired.contains(&format!("({packs} read from pack headers)")),
+        "{repaired}"
+    );
+    let checked = env.ok(&[os("check"), os("--read-data")]);
+    assert!(checked.trim_end().ends_with("no errors found"), "{checked}");
+
+    let target = env.root.join("restored");
+    env.ok(&[
+        os("restore"),
+        os("latest"),
+        os("--target"),
+        target.as_os_str(),
+    ]);
+    assert_eq!(
+        fs::read(restored_path(&target, &src).join("data.bin")).unwrap(),
+        data
+    );
+    let again = env.ok(&[os("repair"), os("index")]);
+    assert!(again.trim_end().ends_with("nothing to repair"), "{again}");
+}
