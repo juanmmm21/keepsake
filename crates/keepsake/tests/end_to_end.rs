@@ -19,6 +19,8 @@ struct Env {
     repo: OsString,
     password: PathBuf,
     cache: PathBuf,
+    /// Opciones globales de más (las del almacén).
+    extra: Vec<OsString>,
 }
 
 impl Env {
@@ -38,6 +40,28 @@ impl Env {
         env
     }
 
+    /// Un repositorio en un servidor SFTP: `scripts/sftp-test.sh` levanta OpenSSH y da la URL,
+    /// la clave y el `known_hosts`. Cada prueba usa su propia carpeta.
+    fn on_sftp() -> Self {
+        let mut env = Self::new();
+        let base = std::env::var("KEEPSAKE_TEST_SFTP_URL")
+            .expect("KEEPSAKE_TEST_SFTP_URL (run scripts/sftp-test.sh)");
+        let unique = env
+            .root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "");
+        env.repo = OsString::from(format!("{base}/e2e-{unique}"));
+        env.extra = vec![
+            OsString::from("--sftp-key"),
+            std::env::var_os("KEEPSAKE_TEST_SFTP_KEY").unwrap(),
+            OsString::from("--sftp-known-hosts"),
+            std::env::var_os("KEEPSAKE_TEST_SFTP_KNOWN_HOSTS").unwrap(),
+        ];
+        env
+    }
+
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
@@ -49,6 +73,7 @@ impl Env {
             cache: root.join("cache"),
             root,
             password,
+            extra: Vec::new(),
             _dir: dir,
         }
     }
@@ -59,6 +84,7 @@ impl Env {
             .arg(&self.repo)
             .arg("--password-file")
             .arg(&self.password)
+            .args(&self.extra)
             .args(args)
             .env_remove("KEEPSAKE_REPOSITORY")
             .env_remove("KEEPSAKE_PASSWORD_FILE")
@@ -269,6 +295,49 @@ fn backup_and_restore_round_trip_on_s3() {
     let restored = restored_path(&target, &src);
     assert_eq!(snapshot_of(&restored), original);
     make_writable(&restored);
+}
+
+#[test]
+#[ignore = "needs an SFTP server: scripts/sftp-test.sh"]
+fn backup_and_restore_round_trip_on_sftp() {
+    let env = Env::on_sftp();
+    let original = round_trip(&env);
+    // Sin caché, todo (índices, árboles, paquetes) sale del servidor.
+    let target = env.root.join("restore-no-cache");
+    env.ok(&[
+        os("--no-cache"),
+        os("restore"),
+        os("latest"),
+        os("--target"),
+        target.as_os_str(),
+    ]);
+    let src = env.root.join("src");
+    let restored = restored_path(&target, &src);
+    assert_eq!(snapshot_of(&restored), original);
+    make_writable(&restored);
+}
+
+#[test]
+#[ignore = "needs an SFTP server: scripts/sftp-test.sh"]
+fn an_unknown_sftp_server_is_refused_before_asking_anything() {
+    let mut env = Env::on_sftp();
+    let empty = env.root.join("empty_known_hosts");
+    fs::write(&empty, "").unwrap();
+    env.extra[3] = empty.into_os_string();
+    let output = env.keepsake(&[os("snapshots")]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("host key verification failed"), "{stderr}");
+}
+
+#[test]
+fn malformed_sftp_urls_fail_before_asking_anything() {
+    let mut env = Env::new();
+    env.repo = OsString::from("sftp://alice:secret@backup.example.com/srv");
+    let output = env.keepsake(&[os("snapshots")]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("must not carry a password"), "{stderr}");
 }
 
 #[test]
