@@ -1,4 +1,5 @@
 mod format;
+mod key;
 mod live;
 mod passphrase;
 
@@ -207,6 +208,11 @@ enum Command {
         /// A prune running at the same time could then make data look missing.
         #[arg(long)]
         no_lock: bool,
+    },
+    /// Manage the passphrases that open the repository, and export or import its key.
+    Key {
+        #[command(subcommand)]
+        action: key::KeyCommand,
     },
     /// Remove abandoned locks: not refreshed for 30 minutes, or left by a process of this
     /// machine that no longer runs. Abandoned locks are also removed by any command that locks.
@@ -580,7 +586,7 @@ fn now() -> Result<Timestamp, String> {
 fn passphrase(cli: &Cli, confirm: bool) -> Result<Passphrase, String> {
     match &cli.password_file {
         Some(path) => passphrase::from_file(path),
-        None => passphrase::prompt(confirm),
+        None => passphrase::prompt("Repository passphrase", confirm),
     }
 }
 
@@ -1093,6 +1099,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        Command::Key { action } => key::run(&cli, action, &mut out)?,
         Command::Unlock { all } => {
             let repo = open(&cli)?;
             let removed = repo

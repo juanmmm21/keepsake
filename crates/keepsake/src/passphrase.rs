@@ -31,16 +31,18 @@ pub fn from_file(path: &Path) -> Result<Passphrase, String> {
     Ok(Passphrase::new(bytes))
 }
 
-pub fn prompt(confirm: bool) -> Result<Passphrase, String> {
+/// Pregunta en la terminal. `what` dice qué frase es («Repository passphrase», «New
+/// passphrase»...); con `confirm`, se pide dos veces.
+pub fn prompt(what: &str, confirm: bool) -> Result<Passphrase, String> {
     let read = |label: &str| {
         rpassword::prompt_password(label)
             .map_err(|error| format!("cannot read the passphrase from the terminal: {error}"))
     };
-    let first = read("Repository passphrase: ")?;
+    let first = read(&format!("{what}: "))?;
     if first.is_empty() {
         return Err("the passphrase cannot be empty".to_owned());
     }
-    if confirm && read("Repeat the passphrase: ")? != first {
+    if confirm && read(&format!("Repeat the {}: ", what.to_lowercase()))? != first {
         return Err("the two passphrases do not match".to_owned());
     }
     Ok(Passphrase::from(first))
