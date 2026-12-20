@@ -647,13 +647,15 @@ pub(crate) mod tests {
         assert_eq!(lock_ids(&*backend), vec![ObjectRef::Lock(exclusive.id())]);
         exclusive.release().unwrap();
 
-        // Renovar cambia el objeto sin dejar el viejo.
+        // Renovar cambia el objeto sin dejar el viejo. Un segundo entre renovaciones: con menos,
+        // en S3 el listado de abajo puede pillar la siguiente a medias (la nueva escrita y la
+        // vieja aún sin borrar).
         let lock = repo
             .lock_with(
                 LockKind::Shared,
                 HOST,
                 LockPolicy {
-                    refresh_every: Duration::from_millis(100),
+                    refresh_every: Duration::from_secs(1),
                     give_up_after: Duration::from_secs(20),
                     stale_after: Duration::from_secs(30),
                 },
