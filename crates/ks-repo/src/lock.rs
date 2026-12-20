@@ -647,9 +647,8 @@ pub(crate) mod tests {
         assert_eq!(lock_ids(&*backend), vec![ObjectRef::Lock(exclusive.id())]);
         exclusive.release().unwrap();
 
-        // Renovar cambia el objeto sin dejar el viejo. Un segundo entre renovaciones: con menos,
-        // en S3 el listado de abajo puede pillar la siguiente a medias (la nueva escrita y la
-        // vieja aún sin borrar).
+        // Renovar cambia el objeto sin dejar el viejo. Un segundo entre renovaciones, para que la
+        // siguiente no se cruce con las comprobaciones de abajo.
         let lock = repo
             .lock_with(
                 LockKind::Shared,
@@ -669,9 +668,15 @@ pub(crate) mod tests {
         }
         let renewed = lock.id();
         lock.check().unwrap();
-        let listed = lock_ids(&*backend);
+        // El id cambia en cuanto el nuevo está escrito y el viejo se borra justo después (nuevo
+        // antes que viejo, nunca sin ninguno): en un almacén lento hay un momento con los dos.
+        let mut listed = lock_ids(&*backend);
+        while listed.contains(&ObjectRef::Lock(taken)) {
+            assert!(Instant::now() < deadline, "the old lock was never removed");
+            thread::sleep(Duration::from_millis(20));
+            listed = lock_ids(&*backend);
+        }
         assert!(listed.contains(&ObjectRef::Lock(renewed)), "{listed:?}");
-        assert!(!listed.contains(&ObjectRef::Lock(taken)), "{listed:?}");
         lock.release().unwrap();
         assert!(lock_ids(&*backend).is_empty());
     }
