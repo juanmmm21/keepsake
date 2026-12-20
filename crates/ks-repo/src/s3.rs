@@ -154,9 +154,11 @@ impl S3Backend {
             Some(object) => format!("{}/{object}", self.location),
             None => self.location.clone(),
         };
-        BackendError::Io {
-            location,
-            source: std::io::Error::other(describe(&error)),
+        let source = std::io::Error::other(describe(&error));
+        if is_transient(&error) {
+            BackendError::Unavailable { location, source }
+        } else {
+            BackendError::Io { location, source }
         }
     }
 
@@ -247,6 +249,12 @@ impl Backend for S3Backend {
             Err(error) => error,
         };
         check_range(object, self.size(object)?, &range)?;
+        // El objeto tiene los bytes pedidos y aun así llegaron menos: la respuesta se cortó por
+        // el camino, y eso se arregla repitiendo.
+        let error = match error.kind() {
+            ErrorKind::Unexpected => error.set_temporary(),
+            _ => error,
+        };
         Err(self.error(Some(object), error))
     }
 
@@ -278,6 +286,14 @@ impl Backend for S3Backend {
             .delete(&object.path())
             .map_err(|error| self.error(Some(object), error))
     }
+}
+
+/// Lo que vale la pena reintentar: `opendal` marca como temporales los fallos de red, los 5xx y
+/// el 429. Se excluye la carga de credenciales, que también marca así: sin credenciales en el
+/// entorno, insistir medio minuto solo retrasa el mensaje que dice cómo arreglarlo.
+fn is_transient(error: &opendal::Error) -> bool {
+    (error.is_temporary() || error.kind() == ErrorKind::RateLimited)
+        && !error.to_string().contains("credential")
 }
 
 /// Una frase que se entienda en vez del volcado de `opendal` (cabeceras HTTP incluidas), con una
@@ -418,6 +434,31 @@ mod tests {
             );
             assert!(!text.contains("headers"), "{text:?}");
         }
+    }
+
+    #[test]
+    fn only_passing_failures_are_transient() {
+        let response = |status: u16| format!("Parts {{ status: {status}, version: HTTP/1.1 }}");
+        let unreachable = opendal::Error::new(ErrorKind::Unexpected, "send http request")
+            .set_temporary()
+            .set_source(std::io::Error::other("connection refused"));
+        let busy = opendal::Error::new(ErrorKind::Unexpected, "SlowDown")
+            .set_temporary()
+            .with_context("response", response(503));
+        let throttled = opendal::Error::new(ErrorKind::RateLimited, "")
+            .with_context("response", response(429));
+        let no_credentials = opendal::Error::new(
+            ErrorKind::Unexpected,
+            "loading credential to sign http request",
+        )
+        .set_temporary();
+        let denied = opendal::Error::new(ErrorKind::PermissionDenied, "AccessDenied")
+            .with_context("response", response(403));
+        assert!(is_transient(&unreachable));
+        assert!(is_transient(&busy));
+        assert!(is_transient(&throttled));
+        assert!(!is_transient(&no_credentials));
+        assert!(!is_transient(&denied));
     }
 
     #[test]
