@@ -1337,6 +1337,197 @@ fn a_broken_configuration_names_the_file_and_line() {
 }
 
 /// Como `Env::keepsake`, pero sin `--password-file`: la frase sale de donde digan `args`.
+/// Un perfil con avisos: la orden falsa apunta cada aviso en una línea de `notices` y escribe
+/// algo en su salida, que no puede acabar en la de keepsake.
+fn notifying_profile(env: &Env, stale_after: &str) -> (PathBuf, PathBuf) {
+    let src = env.root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("notes.txt"), b"notes").unwrap();
+    let notices = env.root.join("notices");
+    let script = env.root.join("notify.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho 'from the notify command'\n\
+             printf '%s|%s|%s|%s|%s\\n' \"$KEEPSAKE_EVENT\" \"$KEEPSAKE_PROFILE\" \
+             \"$KEEPSAKE_COMMAND\" \"$KEEPSAKE_LAST_BACKUP\" \"$KEEPSAKE_MESSAGE\" >> {}\n",
+            notices.display()
+        ),
+    )
+    .unwrap();
+    let config = env.root.join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[profiles.daily]\n\
+             repository = {:?}\n\
+             password-file = {:?}\n\
+             [profiles.daily.backup]\n\
+             paths = [{:?}]\n\
+             [profiles.daily.notify]\n\
+             command = [\"/bin/sh\", {:?}]\n\
+             {stale_after}",
+            env.repo.to_str().unwrap(),
+            env.password.to_str().unwrap(),
+            src.to_str().unwrap(),
+            script.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    (config, notices)
+}
+
+fn notices_of(path: &Path) -> Vec<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => text.lines().map(str::to_owned).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[test]
+fn a_failing_run_with_a_profile_runs_the_notify_command() {
+    let env = Env::new();
+    let (config, notices) = notifying_profile(&env, "");
+    assert!(with_profile(&env, &config, &[os("init")]).status.success());
+    let output = with_profile(&env, &config, &[os("backup"), os("--json")]);
+    assert!(output.status.success());
+    // Todo bien: ningún aviso.
+    assert!(notices_of(&notices).is_empty());
+
+    // Un fichero que no se puede leer: la copia termina (salida 3), cuenta como buena y avisa.
+    let locked = env.root.join("src").join("locked.txt");
+    fs::write(&locked, b"secret").unwrap();
+    fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
+    // Como root se lee igual: entonces no hay copia parcial que probar.
+    if File::open(&locked).is_err() {
+        let state = env.cache.join("profiles").join("daily.json");
+        fs::write(&state, "{\"last_backup\": 1000}").unwrap();
+        let output = with_profile(&env, &config, &[os("backup")]);
+        assert_eq!(output.status.code(), Some(3));
+        let seen = notices_of(&notices);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].starts_with("partial|daily|backup|"), "{seen:?}");
+        assert!(!fs::read_to_string(&state).unwrap().contains(": 1000"));
+        fs::remove_file(&notices).unwrap();
+    }
+    fs::remove_file(&locked).unwrap();
+
+    // Sin repositorio la copia falla y avisa, con el error y la hora de la última buena.
+    fs::rename(&env.repo, env.root.join("moved")).unwrap();
+    let output = with_profile(&env, &config, &[os("backup"), os("--json")]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("from the notify command"), "{stderr}");
+    let seen = notices_of(&notices);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let fields: Vec<&str> = seen[0].splitn(5, '|').collect();
+    assert_eq!(&fields[..3], ["failure", "daily", "backup"]);
+    assert!(
+        fields[3].ends_with('Z') && fields[3].len() == 20,
+        "{seen:?}"
+    );
+    assert!(fields[4].contains("repo"), "{seen:?}");
+
+    let output = with_profile(&env, &config, &[os("check")]);
+    assert!(!output.status.success());
+    assert!(notices_of(&notices)[1].starts_with("failure|daily|check|"));
+
+    // Una orden de aviso que falla se cuenta, pero no cambia la salida de la orden.
+    fs::rename(env.root.join("moved"), &env.repo).unwrap();
+    fs::write(env.root.join("notify.sh"), "#!/bin/sh\nexit 7\n").unwrap();
+    let output = with_profile(&env, &config, &[os("snapshots")]);
+    assert!(output.status.success());
+    fs::rename(&env.repo, env.root.join("moved")).unwrap();
+    let output = with_profile(&env, &config, &[os("prune")]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("notify command") && stderr.contains("failed"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn last_backup_warns_once_a_day_while_no_backup_is_recent() {
+    let env = Env::new();
+    let (config, notices) = notifying_profile(&env, "stale-after = \"2d\"\n");
+    let state = env.cache.join("profiles").join("daily.json");
+
+    // Sin copias todavía: el plazo empieza ahora.
+    let out = stdout_of(&with_profile(&env, &config, &[os("last-backup")]));
+    assert!(
+        out.contains("no good backup of profile daily recorded"),
+        "{out}"
+    );
+    assert!(out.contains("within the limit of 2d 00h"), "{out}");
+
+    assert!(with_profile(&env, &config, &[os("init")]).status.success());
+    assert!(
+        with_profile(&env, &config, &[os("backup")])
+            .status
+            .success()
+    );
+    let out = stdout_of(&with_profile(&env, &config, &[os("last-backup")]));
+    assert!(out.contains("last good backup of profile daily: "), "{out}");
+    // Una copia de otras rutas no cuenta como copia del perfil.
+    let recorded = fs::read_to_string(&state).unwrap();
+    let other = env.root.join("other");
+    fs::create_dir_all(&other).unwrap();
+    assert!(
+        with_profile(&env, &config, &[os("backup"), other.as_os_str()])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&state).unwrap(), recorded);
+
+    // Tres días atrás: atrasado, avisa una vez y no repite en la siguiente pasada.
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let old = now - 3 * 86_400;
+    fs::write(
+        &state,
+        format!("{{\"watching_since\": {old}, \"last_backup\": {old}}}"),
+    )
+    .unwrap();
+    let output = with_profile(&env, &config, &[os("last-backup")]);
+    assert_eq!(output.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        out.contains("(3d 00h ago)") && out.contains("overdue"),
+        "{out}"
+    );
+    assert!(out.contains("notified"), "{out}");
+    let seen = notices_of(&notices);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].starts_with("stale|daily|last-backup|"), "{seen:?}");
+    assert!(seen[0].ends_with("(limit 2d 00h)"), "{seen:?}");
+
+    let output = with_profile(&env, &config, &[os("last-backup")]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("notified"));
+    assert_eq!(notices_of(&notices).len(), 1);
+
+    // Una copia buena lo pone al día.
+    assert!(
+        with_profile(&env, &config, &[os("backup")])
+            .status
+            .success()
+    );
+    let out = stdout_of(&with_profile(&env, &config, &[os("last-backup")]));
+    assert!(out.contains("within the limit"), "{out}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_keepsake"))
+        .arg("last-backup")
+        .env_remove("KEEPSAKE_PROFILE")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("needs --profile"));
+}
+
 fn without_password_file(env: &Env, args: &[&OsStr]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_keepsake"))
         .arg("--repo")
@@ -1522,7 +1713,8 @@ fn schedule_writes_units_whose_commands_back_up_and_maintain() {
     env.ok(&[os("init")]);
     let config = scheduled_profile(
         &env,
-        "[profiles.daily.schedule]\nbackup = \"daily 02:30\"\nmaintenance = \"weekly sun 04:00\"\n",
+        "[profiles.daily.schedule]\nbackup = \"daily 02:30\"\nmaintenance = \"weekly sun 04:00\"\n\
+         [profiles.daily.notify]\ncommand = \"true\"\nstale-after = \"2d\"\n",
     );
     let dir = env.root.join("units");
     let args = [os("--system"), os("systemd"), os("--dir"), dir.as_os_str()];
@@ -1533,8 +1725,9 @@ fn schedule_writes_units_whose_commands_back_up_and_maintain() {
         first.contains("maintenance: weekly on Sun at 04:00"),
         "{first}"
     );
+    assert!(first.contains("watch: hourly at :15"), "{first}");
     let again = stdout_of(&schedule(&env, &config, &args, None));
-    assert_eq!(again.matches("unchanged").count(), 4, "{again}");
+    assert_eq!(again.matches("unchanged").count(), 6, "{again}");
     assert!(!again.contains("wrote"), "{again}");
 
     let backup = fs::read_to_string(dir.join("keepsake-daily-backup.service")).unwrap();
@@ -1542,10 +1735,14 @@ fn schedule_writes_units_whose_commands_back_up_and_maintain() {
     let timer = fs::read_to_string(dir.join("keepsake-daily-maintenance.timer")).unwrap();
     assert!(timer.contains("OnCalendar=Sun *-*-* 04:00:00"), "{timer}");
 
-    // Lo que lanzaría systemd, lanzado a mano: una copia y después forget, prune y check.
+    let watch = fs::read_to_string(dir.join("keepsake-daily-watch.service")).unwrap();
+
+    // Lo que lanzaría systemd, lanzado a mano: una copia, después forget, prune y check, y la
+    // vigilancia, que ve la copia recién hecha.
     let mut commands = exec_starts(&backup);
     commands.extend(exec_starts(&maintenance));
-    assert_eq!(commands.len(), 4, "{backup}{maintenance}");
+    commands.extend(exec_starts(&watch));
+    assert_eq!(commands.len(), 5, "{backup}{maintenance}{watch}");
     for words in commands {
         let output = Command::new(&words[0])
             .args(&words[1..])
@@ -1604,7 +1801,8 @@ fn launchd_agents_are_printed_and_lint_clean() {
     let config = scheduled_profile(
         &env,
         "[profiles.daily.schedule]\nbackup = [\"hourly :10\", \"daily 12:00\"]\n\
-         maintenance = \"monthly 1 05:00\"\n",
+         maintenance = \"monthly 1 05:00\"\n\
+         [profiles.daily.notify]\ncommand = \"true\"\nstale-after = \"36h\"\n",
     );
     let printed = stdout_of(&schedule(
         &env,
@@ -1635,6 +1833,7 @@ fn launchd_agents_are_printed_and_lint_clean() {
     for name in [
         "keepsake.daily.backup.plist",
         "keepsake.daily.maintenance.plist",
+        "keepsake.daily.watch.plist",
     ] {
         let output = Command::new("plutil")
             .arg("-lint")
@@ -1650,6 +1849,9 @@ fn launchd_agents_are_printed_and_lint_clean() {
     let agent = fs::read_to_string(dir.join("keepsake.daily.backup.plist")).unwrap();
     assert!(agent.starts_with("<?xml"), "{agent}");
     assert_eq!(agent.matches("<dict>").count(), 4, "{agent}");
+    let watch = fs::read_to_string(dir.join("keepsake.daily.watch.plist")).unwrap();
+    assert!(watch.contains("<string>last-backup</string>"), "{watch}");
+    assert!(watch.contains("<key>RunAtLoad</key>"), "{watch}");
 }
 
 #[test]
