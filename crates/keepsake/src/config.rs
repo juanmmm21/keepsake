@@ -19,6 +19,7 @@ use serde::de::{self, Deserializer, Visitor};
 use toml::Spanned;
 
 use crate::passphrase::CommandLine;
+use crate::schedule::{PassphraseSource, ProfileSchedule, ScheduleSection};
 use crate::{Cli, Command};
 
 /// El fichero entero: solo perfiles, para que una clave mal escrita fuera de ellos no pase
@@ -62,6 +63,8 @@ pub struct Profile {
     prune: PruneSection,
     #[serde(default)]
     check: CheckSection,
+    #[serde(default)]
+    schedule: ScheduleSection,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -317,6 +320,31 @@ impl Config {
         cli: &mut Cli,
         home: Option<&Path>,
     ) -> Result<(), String> {
+        // `schedule` mira el perfil tal cual, antes de mezclarlo con la línea de órdenes.
+        let schedule = ProfileSchedule {
+            has_repository: profile.repository.is_some(),
+            has_paths: !profile.backup.paths.is_empty(),
+            has_policy: [
+                profile.forget.keep_last,
+                profile.forget.keep_hourly,
+                profile.forget.keep_daily,
+                profile.forget.keep_weekly,
+                profile.forget.keep_monthly,
+                profile.forget.keep_yearly,
+            ]
+            .iter()
+            .any(|count| count.is_some_and(|count| count > 0))
+                || !profile.forget.keep_tag.is_empty(),
+            passphrase: if profile.password_file.is_some() || profile.password_command.is_some() {
+                PassphraseSource::FileOrCommand
+            } else if profile.keyring {
+                PassphraseSource::Keyring
+            } else {
+                PassphraseSource::Terminal
+            },
+            backup: Vec::new(),
+            maintenance: Vec::new(),
+        };
         let optional_path = |value: &Option<ConfigPath>| {
             value
                 .as_ref()
@@ -418,6 +446,13 @@ impl Config {
             }
             Command::Check { read_data, .. } => {
                 fill(read_data, profile.check.read_data.map(|percent| percent.0));
+            }
+            Command::Schedule(args) => {
+                args.profile = Some(ProfileSchedule {
+                    backup: profile.schedule.backup.0,
+                    maintenance: profile.schedule.maintenance.0,
+                    ..schedule
+                });
             }
             Command::Init
             | Command::Snapshots
@@ -789,5 +824,47 @@ password-file = "/home/alice/p"
         let mut empty = config("").unwrap();
         let error = empty.take_profile("work").err().unwrap();
         assert!(error.contains("has no profiles"), "{error}");
+    }
+
+    fn schedule_of(text: &str) -> crate::schedule::ProfileSchedule {
+        let cli = applied(text, "home", &["keepsake", "--repo", "/srv/r", "schedule"]).unwrap();
+        let Command::Schedule(args) = cli.command else {
+            panic!("not a schedule: {:?}", cli.command);
+        };
+        args.profile.unwrap()
+    }
+
+    #[test]
+    fn the_schedule_comes_from_the_profile_alone() {
+        let text = format!(
+            "{EXAMPLE}\n[profiles.home.schedule]\nbackup = [\"daily 02:30\", \"daily 14:30\"]\n\
+             maintenance = \"weekly sun 04:00\"\n"
+        );
+        let schedule = schedule_of(&text);
+        assert_eq!(schedule.backup.len(), 2);
+        assert_eq!(schedule.maintenance.len(), 1);
+        assert_eq!(schedule.backup[1].to_string(), "daily at 14:30");
+        assert!(schedule.has_repository && schedule.has_paths && schedule.has_policy);
+        assert_eq!(schedule.passphrase, PassphraseSource::FileOrCommand);
+
+        // `--repo` dado a mano no cuenta: el servicio solo tendrá el perfil.
+        let bare = schedule_of("[profiles.home]\nkeyring = true\n");
+        assert!(!bare.has_repository && !bare.has_paths && !bare.has_policy);
+        assert!(bare.backup.is_empty() && bare.maintenance.is_empty());
+        assert_eq!(bare.passphrase, PassphraseSource::Keyring);
+        let zero = schedule_of("[profiles.home.forget]\nkeep-daily = 0\n");
+        assert!(!zero.has_policy);
+        assert_eq!(zero.passphrase, PassphraseSource::Terminal);
+    }
+
+    #[test]
+    fn a_wrong_schedule_names_the_line() {
+        let error = error_of("[profiles.a]\n\n[profiles.a.schedule]\nbackup = \"daily 25:00\"\n");
+        assert!(error.contains("line 4"), "{error}");
+        assert!(error.contains("not a schedule"), "{error}");
+        let error = error_of("[profiles.a.schedule]\nbackup = []\n");
+        assert!(error.contains("list is empty"), "{error}");
+        let error = error_of("[profiles.a.schedule]\nbackups = \"daily\"\n");
+        assert!(error.contains("backups"), "{error}");
     }
 }

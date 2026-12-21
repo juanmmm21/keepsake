@@ -4,6 +4,7 @@ mod key;
 mod keyring;
 mod live;
 mod passphrase;
+mod schedule;
 mod secrets;
 
 use std::ffi::OsString;
@@ -259,6 +260,22 @@ enum Command {
         #[command(subcommand)]
         action: keyring::KeyringCommand,
     },
+    /// Write the systemd timers or launchd agents that run a profile's backups at set times.
+    ///
+    /// The times come from the profile's `schedule` section: `backup = "daily 02:30"` and,
+    /// optionally, `maintenance = "weekly sun 04:00"` (forget --apply, prune and check, one after
+    /// the other). Each can be a list; the forms are hourly [:MM], daily [HH:MM], weekly [DAY]
+    /// [HH:MM] and monthly [1-28] [HH:MM], in local time. systemd catches up on a run missed while
+    /// the machine was off; launchd only on one missed while it was asleep. systemd user timers
+    /// only run while you are logged in, unless lingering is on (loginctl enable-linger).
+    ///
+    /// The files only run `keepsake --config FILE --profile NAME ...`, so everything else keeps
+    /// coming from the profile. The passphrase must come from the profile too, with nobody at the
+    /// terminal: a password-file, a password-command or keyring = true. On Linux the Secret
+    /// Service keyring is only open while you are logged in with it unlocked; for backups at any
+    /// time, use a password file. Files keepsake did not write are never replaced, and nothing
+    /// starts unless --enable is given.
+    Schedule(schedule::ScheduleArgs),
     /// Fix the repository after damage that `check` reports.
     Repair {
         #[command(subcommand)]
@@ -746,6 +763,8 @@ fn apply_profile(cli: &mut Cli) -> Result<(), String> {
         })?,
     };
     let mut config = config::Config::load(&path)?;
+    // `schedule` escribe en el servicio el fichero que se usó de verdad.
+    cli.config = Some(path);
     let profile = config.take_profile(&name)?;
     config.apply(profile, cli, home.as_deref())
 }
@@ -1406,6 +1425,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
         }
         Command::Keyring { action } => keyring::run(&cli, action, &mut out)?,
+        Command::Schedule(args) => schedule::run(
+            args,
+            cli.profile.as_deref(),
+            cli.config.as_deref(),
+            home().as_deref(),
+            &mut out,
+        )?,
         Command::Unlock { all } => {
             let repo = open(&cli)?;
             let removed = repo
