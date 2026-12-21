@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use ks_core::{BlobType, ObjectId};
 
 use crate::backend::BackendError;
+use crate::restorer::{ConflictReason, RestoreConflict};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RepoError {
@@ -81,8 +82,18 @@ pub enum RepoError {
     #[error("invalid exclusion {pattern:?}: {reason}")]
     InvalidExclude { pattern: String, reason: String },
 
-    #[error("restore target {} must be a new or empty folder, so nothing is overwritten", path.display())]
-    TargetNotEmpty { path: PathBuf },
+    #[error("cannot restore into {}: {reason}", path.display())]
+    InvalidRestoreTarget { path: PathBuf, reason: String },
+
+    #[error("invalid restore pattern {pattern:?}: {reason}")]
+    InvalidRestorePattern { pattern: String, reason: String },
+
+    /// Sin `overwrite` (o con una carpeta en el camino) no se escribe nada: se dice qué choca.
+    #[error("{}", conflicts_message(target, conflicts))]
+    RestoreConflicts {
+        target: PathBuf,
+        conflicts: Vec<RestoreConflict>,
+    },
 
     /// Un hilo de la copia se quedó sin el otro extremo: el error de verdad es el del hilo que
     /// se paró, que es el que se devuelve.
@@ -143,3 +154,33 @@ impl RepoError {
 }
 
 pub type RepoResult<T> = Result<T, RepoError>;
+
+/// Cuántos conflictos se nombran en el mensaje; el resto solo se cuenta.
+const SHOWN_CONFLICTS: usize = 5;
+
+fn conflicts_message(target: &std::path::Path, conflicts: &[RestoreConflict]) -> String {
+    let mut message = format!(
+        "nothing was restored: {} entries in {} are in the way",
+        conflicts.len(),
+        target.display()
+    );
+    for conflict in conflicts.iter().take(SHOWN_CONFLICTS) {
+        message.push_str(&format!("\n  {conflict}"));
+    }
+    if conflicts.len() > SHOWN_CONFLICTS {
+        message.push_str(&format!(
+            "\n  and {} more",
+            conflicts.len() - SHOWN_CONFLICTS
+        ));
+    }
+    let hint = if conflicts
+        .iter()
+        .all(|conflict| conflict.reason == ConflictReason::FolderInTheWay)
+    {
+        "move those folders away or restore into another folder"
+    } else {
+        "restore into another folder, or use --overwrite to replace them (folders are never replaced)"
+    };
+    message.push_str(&format!("\n{hint}"));
+    message
+}

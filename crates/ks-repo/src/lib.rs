@@ -48,7 +48,10 @@ pub use prune::{
 };
 pub use repair::{IndexProblem, RemovedIndex, RepairOptions, RepairReport};
 pub use repository::Repository;
-pub use restorer::{RestoreSummary, restore};
+pub use restorer::{
+    ConflictReason, EntryKind, PlannedEntry, RestoreAction, RestoreConflict, RestoreFilter,
+    RestoreOptions, RestorePlan, RestoreSummary, plan_restore, restore, restore_with,
+};
 pub use retention::{
     GroupBy, GroupKey, GroupPlan, KeepReason, RetentionError, RetentionPolicy, Verdict,
 };
