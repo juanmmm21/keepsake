@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
 use toml::Spanned;
 
+use crate::passphrase::CommandLine;
 use crate::{Cli, Command};
 
 /// El fichero entero: solo perfiles, para que una clave mal escrita fuera de ellos no pase
@@ -38,6 +39,10 @@ type ConfigPath = Spanned<String>;
 pub struct Profile {
     repository: Option<ConfigPath>,
     password_file: Option<ConfigPath>,
+    password_command: Option<PasswordCommand>,
+    #[serde(default)]
+    keyring: bool,
+    s3_credentials_file: Option<ConfigPath>,
     cache_dir: Option<ConfigPath>,
     #[serde(default)]
     no_cache: bool,
@@ -122,6 +127,33 @@ impl<'de> Deserialize<'de> for GroupByField {
         crate::parse_group_by(&text)
             .map(Self)
             .map_err(de::Error::custom)
+    }
+}
+
+/// `password-command = "pass show keepsake"` (palabras separadas por espacios, como en la línea
+/// de órdenes) o `["pass", "show", "my keepsake"]`, para argumentos con espacios dentro.
+#[derive(Debug)]
+struct PasswordCommand(CommandLine);
+
+impl<'de> Deserialize<'de> for PasswordCommand {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Written {
+            Words(String),
+            List(Vec<String>),
+        }
+
+        let command = match Written::deserialize(deserializer).map_err(|_| {
+            de::Error::custom("expected the command as a string or a list of strings")
+        })? {
+            Written::Words(text) => CommandLine::parse(&text).map_err(de::Error::custom)?,
+            Written::List(words) if words.first().is_some_and(|program| !program.is_empty()) => {
+                CommandLine(words.into_iter().map(OsString::from).collect())
+            }
+            Written::List(_) => return Err(de::Error::custom("the command is empty")),
+        };
+        Ok(Self(command))
     }
 }
 
@@ -298,9 +330,16 @@ impl Config {
                 .map(|value| self.repository(value, home))
                 .transpose()?;
         }
+        // La frase sale de un solo sitio: si se da a mano un fichero o una orden, no se mira
+        // ninguno de los dos en el perfil.
+        if cli.password_file.is_none() && cli.password_command.is_none() {
+            cli.password_file = optional_path(&profile.password_file)?;
+            cli.password_command = profile.password_command.map(|command| command.0);
+        }
+        cli.keyring |= profile.keyring;
         fill(
-            &mut cli.password_file,
-            optional_path(&profile.password_file)?,
+            &mut cli.s3_credentials_file,
+            optional_path(&profile.s3_credentials_file)?,
         );
         fill(&mut cli.cache_dir, optional_path(&profile.cache_dir)?);
         cli.no_cache |= profile.no_cache;
@@ -386,7 +425,8 @@ impl Config {
             | Command::Restore { .. }
             | Command::Key { .. }
             | Command::Repair { .. }
-            | Command::Unlock { .. } => {}
+            | Command::Unlock { .. }
+            | Command::Keyring { .. } => {}
         }
         Ok(())
     }
@@ -648,12 +688,79 @@ s3-region = "eu-west-1"
             ("[profiles.a.backup]\nthreads = 0\n", "line 2"),
             ("[profiles.a]\nrepository = 3\n", "line 2"),
             ("[profile.a]\n", "line 1"),
+            ("[profiles.a]\n\npassword-command = []\n", "line 3"),
+            ("[profiles.a]\npassword-command = \"  \"\n", "line 2"),
+            ("[profiles.a]\npassword-command = 7\n", "line 2"),
         ];
         for (text, line) in cases {
             let error = error_of(text);
             assert!(error.contains(line), "{text:?}: {error}");
             assert!(error.starts_with("config.toml"), "{text:?}: {error}");
         }
+    }
+
+    #[test]
+    fn where_the_secrets_come_from() {
+        let text = r#"
+[profiles.a]
+repository = "s3:https://backup.example.com/example-bucket"
+password-command = "pass show keepsake"
+keyring = true
+s3-credentials-file = "~/.config/keepsake/s3.credentials"
+
+[profiles.b]
+password-command = ["secret-tool", "lookup", "app", "my keepsake"]
+password-file = "/home/alice/p"
+"#;
+        let cli = applied(text, "a", &["keepsake", "snapshots"]).unwrap();
+        assert_eq!(
+            cli.password_command,
+            Some(CommandLine::parse("pass show keepsake").unwrap())
+        );
+        assert!(cli.keyring);
+        assert_eq!(
+            cli.s3_credentials_file.as_deref(),
+            Some(Path::new("/home/alice/.config/keepsake/s3.credentials"))
+        );
+
+        // Una lista guarda los espacios dentro de un argumento; el perfil puede traer los dos
+        // y es al usarlos cuando se avisa.
+        let cli = applied(text, "b", &["keepsake", "snapshots"]).unwrap();
+        assert_eq!(
+            cli.password_command.map(|command| command.0),
+            Some(
+                ["secret-tool", "lookup", "app", "my keepsake"]
+                    .map(OsString::from)
+                    .to_vec()
+            )
+        );
+        assert!(cli.password_file.is_some());
+
+        // Un fichero dado a mano deja fuera la orden del perfil, y al revés.
+        let cli = applied(
+            text,
+            "a",
+            &["keepsake", "--password-file", "/home/alice/q", "snapshots"],
+        )
+        .unwrap();
+        assert_eq!(cli.password_command, None);
+        assert!(cli.keyring);
+        let cli = applied(
+            text,
+            "b",
+            &[
+                "keepsake",
+                "--password-command",
+                "cat /home/alice/q",
+                "snapshots",
+            ],
+        )
+        .unwrap();
+        assert_eq!(cli.password_file, None);
+        assert_eq!(
+            cli.password_command,
+            Some(CommandLine::parse("cat /home/alice/q").unwrap())
+        );
     }
 
     #[test]

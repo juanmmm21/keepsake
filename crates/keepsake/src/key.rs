@@ -9,7 +9,8 @@ use clap::Subcommand;
 use ks_core::{ExportedKey, KdfParams, Passphrase};
 use ks_repo::{KeyState, Repository};
 
-use crate::{Cli, backend, format, now, open, passphrase};
+use crate::secrets::{self, SecretKind};
+use crate::{Cli, backend, format, keyring_name, now, open, passphrase};
 
 #[derive(Debug, Subcommand)]
 pub enum KeyCommand {
@@ -123,6 +124,17 @@ pub fn run(cli: &Cli, action: &KeyCommand, out: &mut impl Write) -> Result<(), S
                 short(&old)
             )
             .map_err(print_error)?;
+            // La frase guardada ya no abriría el repositorio: se cambia también, pero solo si
+            // estaba (el llavero no se llena sin pedirlo).
+            if cli.keyring {
+                let name = keyring_name(cli)?;
+                let keyring = secrets::Keyring::native()?;
+                if keyring.get(SecretKind::Passphrase, &name)?.is_some() {
+                    keyring.set(SecretKind::Passphrase, &name, passphrase.as_bytes())?;
+                    writeln!(out, "updated the passphrase stored in the system keyring")
+                        .map_err(print_error)?;
+                }
+            }
         }
         KeyCommand::Export { output, new } => {
             let repo = open(cli)?;

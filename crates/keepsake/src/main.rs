@@ -1,8 +1,10 @@
 mod config;
 mod format;
 mod key;
+mod keyring;
 mod live;
 mod passphrase;
+mod secrets;
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
@@ -18,8 +20,8 @@ use ks_repo::{
     Backend, BackupOptions, BackupProgress, BackupSummary, CheckOptions, CheckReport, Exclusions,
     GroupBy, GroupKey, GroupPlan, IndexProblem, LocalBackend, LockKind, PruneOptions, PruneReport,
     Rate, ReadData, RepairOptions, RepairReport, RepoError, RepoLock, Repository, RetentionPolicy,
-    RetryEvent, RetryPolicy, RetryingBackend, S3Backend, S3Config, SftpBackend, SftpConfig,
-    ThrottledBackend,
+    RetryEvent, RetryPolicy, RetryingBackend, S3Backend, S3Config, S3Credentials, SftpBackend,
+    SftpConfig, ThrottledBackend,
 };
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
@@ -40,8 +42,8 @@ struct Cli {
     /// Repository location: a local folder; an SFTP server as
     /// sftp://user@backup.example.com[:port]/path or sftp:user@backup.example.com:path; or an
     /// S3-compatible bucket as s3:https://backup.example.com/example-bucket[/prefix]. S3
-    /// credentials come from the standard AWS environment (AWS_ACCESS_KEY_ID,
-    /// AWS_SECRET_ACCESS_KEY, AWS_PROFILE...).
+    /// credentials come from --s3-credentials-file, then the keyring (with --keyring), then the
+    /// standard AWS environment (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_PROFILE...).
     #[arg(short, long, env = "KEEPSAKE_REPOSITORY", global = true)]
     repo: Option<OsString>,
 
@@ -88,10 +90,35 @@ struct Cli {
     )]
     limit_download: Option<u64>,
 
-    /// File holding the passphrase, readable only by its owner. Without it, keepsake asks on
-    /// the terminal. The passphrase itself is never accepted as an argument.
+    /// File holding the passphrase, readable only by its owner. Without it (or
+    /// --password-command, or a passphrase stored for --keyring), keepsake asks on the
+    /// terminal. The passphrase itself is never accepted as an argument.
     #[arg(long, env = "KEEPSAKE_PASSWORD_FILE", global = true)]
     password_file: Option<PathBuf>,
+
+    /// Program that prints the passphrase on its output, such as "pass show keepsake". It runs
+    /// without a shell: its words are split on spaces (in the configuration file, a list keeps
+    /// spaces inside an argument).
+    #[arg(
+        long,
+        env = "KEEPSAKE_PASSWORD_COMMAND",
+        value_name = "COMMAND",
+        value_parser = passphrase::CommandLine::parse,
+        global = true
+    )]
+    password_command: Option<passphrase::CommandLine>,
+
+    /// Take the passphrase and the S3 credentials stored for this repository in the system
+    /// keyring (Secret Service on Linux, the Keychain on macOS), where `keepsake keyring store`
+    /// puts them. A passphrase file or command still comes first.
+    #[arg(long, env = "KEEPSAKE_KEYRING", global = true)]
+    keyring: bool,
+
+    /// File holding the S3 credentials, readable only by its owner: lines
+    /// AWS_ACCESS_KEY_ID=... and AWS_SECRET_ACCESS_KEY=... (and AWS_SESSION_TOKEN=... if
+    /// needed). Takes precedence over the keyring and the AWS environment.
+    #[arg(long, env = "KEEPSAKE_S3_CREDENTIALS_FILE", global = true)]
+    s3_credentials_file: Option<PathBuf>,
 
     /// Folder for the local cache (indexes and what each file looked like in the last backup).
     /// Defaults to $XDG_CACHE_HOME/keepsake or ~/.cache/keepsake (~/Library/Caches/keepsake on
@@ -226,6 +253,11 @@ enum Command {
     Key {
         #[command(subcommand)]
         action: key::KeyCommand,
+    },
+    /// Keep the passphrase or the S3 credentials in the system keyring, for --keyring.
+    Keyring {
+        #[command(subcommand)]
+        action: keyring::KeyringCommand,
     },
     /// Fix the repository after damage that `check` reports.
     Repair {
@@ -729,11 +761,95 @@ fn now() -> Result<Timestamp, String> {
     })
 }
 
-fn passphrase(cli: &Cli, confirm: bool) -> Result<Passphrase, String> {
-    match &cli.password_file {
-        Some(path) => passphrase::from_file(path),
-        None => passphrase::prompt("Repository passphrase", confirm),
+/// La frase dada a propósito, de un fichero o de una orden; `None` si no se dio ninguna.
+fn given_passphrase(cli: &Cli) -> Result<Option<Passphrase>, String> {
+    match (&cli.password_file, &cli.password_command) {
+        (Some(_), Some(_)) => Err(
+            "give the passphrase in one way only: --password-file or --password-command \
+             (password-file or password-command in the profile)"
+                .to_owned(),
+        ),
+        (Some(path), None) => passphrase::from_file(path).map(Some),
+        (None, Some(command)) => passphrase::from_command(command).map(Some),
+        (None, None) => Ok(None),
     }
+}
+
+/// Fichero u orden; si no, el llavero (con `--keyring`); si no, la terminal. Al crear un
+/// repositorio (`confirm`) no se mira el llavero: la frase todavía no puede estar guardada.
+fn passphrase(cli: &Cli, confirm: bool) -> Result<Passphrase, String> {
+    if let Some(passphrase) = given_passphrase(cli)? {
+        return Ok(passphrase);
+    }
+    if cli.keyring && !confirm {
+        let repository = keyring_name(cli)?;
+        let stored =
+            secrets::Keyring::native()?.get(secrets::SecretKind::Passphrase, &repository)?;
+        if let Some(stored) = stored {
+            return passphrase::from_bytes(&stored).ok_or_else(|| {
+                format!("the passphrase stored in the system keyring for {repository} is empty")
+            });
+        }
+        if !std::io::stdin().is_terminal() {
+            return Err(format!(
+                "no passphrase stored in the system keyring for {repository}: store it with \
+                 `keepsake keyring store`"
+            ));
+        }
+        eprintln!("note: no passphrase stored in the system keyring for {repository}");
+    }
+    passphrase::prompt("Repository passphrase", confirm)
+}
+
+/// Con qué nombre se guarda este repositorio en el llavero: la URL tal como la escribe
+/// keepsake, o la ruta absoluta de una carpeta local (una relativa cambiaría con la carpeta
+/// desde la que se llama).
+fn keyring_name(cli: &Cli) -> Result<String, String> {
+    let repo = repository(cli)?;
+    match repo.to_str() {
+        Some(url) if url.starts_with(ks_repo::s3::URL_SCHEME) => S3Config::from_url(url)
+            .map(|config| config.url())
+            .map_err(|error| error.to_string()),
+        Some(url) if url.starts_with(ks_repo::sftp::URL_SCHEME) => Ok(url.to_owned()),
+        _ => std::path::absolute(repo)
+            .map(|path| path.to_string_lossy().into_owned())
+            .map_err(|error| format!("cannot make {} absolute: {error}", repo.display())),
+    }
+}
+
+fn repository(cli: &Cli) -> Result<&std::path::Path, String> {
+    cli.repo
+        .as_deref()
+        .map(std::path::Path::new)
+        .ok_or_else(|| "no repository given: use --repo or KEEPSAKE_REPOSITORY".to_owned())
+}
+
+/// Las credenciales de S3 dadas a propósito: el fichero y después el llavero. `None` deja que
+/// salgan del entorno de AWS.
+fn s3_credentials(cli: &Cli, config: &S3Config) -> Result<Option<S3Credentials>, String> {
+    if let Some(path) = &cli.s3_credentials_file {
+        return secrets::s3_credentials_from_file(path).map(Some);
+    }
+    if cli.keyring {
+        let name = config.url();
+        let stored = secrets::Keyring::native()?.get(secrets::SecretKind::S3Credentials, &name)?;
+        if let Some(stored) = stored {
+            return secrets::parse_s3_credentials(
+                &stored,
+                &format!("the S3 credentials stored in the system keyring for {name}"),
+            )
+            .map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// La configuración de S3 de la URL con lo que dicen las opciones, salvo las credenciales.
+fn s3_config(cli: &Cli, url: &str) -> Result<S3Config, String> {
+    let mut config = S3Config::from_url(url).map_err(|error| error.to_string())?;
+    config.region = cli.s3_region.clone();
+    config.virtual_host_style = cli.s3_virtual_host;
+    Ok(config)
 }
 
 fn retry_policy(cli: &Cli) -> RetryPolicy {
@@ -774,9 +890,8 @@ fn backend(cli: &Cli) -> Result<Box<dyn Backend>, String> {
             (Box::new(connected), true)
         }
         Some(url) if url.starts_with(ks_repo::s3::URL_SCHEME) => {
-            let mut config = S3Config::from_url(url).map_err(|error| error.to_string())?;
-            config.region = cli.s3_region.clone();
-            config.virtual_host_style = cli.s3_virtual_host;
+            let mut config = s3_config(cli, url)?;
+            config.credentials = s3_credentials(cli, &config)?;
             (
                 Box::new(S3Backend::new(&config).map_err(|error| error.to_string())?),
                 true,
@@ -973,6 +1088,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 "keep the passphrase safe: without it the backups cannot be read by anyone, you included"
             )
             .map_err(print_error)?;
+            if cli.keyring {
+                let name = keyring_name(&cli)?;
+                secrets::Keyring::native()?.set(
+                    secrets::SecretKind::Passphrase,
+                    &name,
+                    passphrase.as_bytes(),
+                )?;
+                writeln!(out, "stored the passphrase in the system keyring")
+                    .map_err(print_error)?;
+            }
         }
         Command::Backup {
             paths,
@@ -1280,6 +1405,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        Command::Keyring { action } => keyring::run(&cli, action, &mut out)?,
         Command::Unlock { all } => {
             let repo = open(&cli)?;
             let removed = repo
