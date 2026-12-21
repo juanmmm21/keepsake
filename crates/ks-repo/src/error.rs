@@ -108,6 +108,12 @@ pub enum RepoError {
     #[error("prune stopped without removing anything: {reason}")]
     PruneRefused { reason: String },
 
+    #[error("cannot run the restore drill: {reason}")]
+    InvalidDrill { reason: String },
+
+    #[error("no randomness to pick the sample: {reason}")]
+    NoRandomness { reason: String },
+
     #[error("cannot check the repository: {reason}")]
     InvalidCheck { reason: String },
 

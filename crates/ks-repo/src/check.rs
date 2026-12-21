@@ -552,18 +552,7 @@ fn choose_packs(mut packs: Vec<ObjectId>, read_data: ReadData) -> RepoResult<Vec
     }
     let total = packs.len();
     let wanted = ((total as f64 * fraction).ceil() as usize).clamp(1, total);
-    // Fisher-Yates parcial: los `wanted` primeros quedan elegidos al azar. El módulo tiene un
-    // sesgo de 1 entre 2^64 / total, que para elegir una muestra no importa.
-    let mut random = vec![0u8; wanted * 8];
-    getrandom::fill(&mut random).map_err(|error| RepoError::InvalidCheck {
-        reason: format!("no randomness to pick the sample: {error}"),
-    })?;
-    for (i, word) in random.as_chunks::<8>().0.iter().enumerate() {
-        let span = (total - i) as u64;
-        let pick = i + (u64::from_le_bytes(*word) % span) as usize;
-        packs.swap(i, pick);
-    }
-    packs.truncate(wanted);
+    crate::sample::keep_random(&mut packs, wanted)?;
     packs.sort();
     Ok(packs)
 }
