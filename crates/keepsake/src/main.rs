@@ -19,12 +19,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Snapshot, Timestamp};
 use ks_repo::{
-    Backend, BackupOptions, BackupProgress, BackupSummary, CheckOptions, CheckReport, DrillOptions,
-    DrillOutcome, DrillReport, DrillSample, EntryKind, Exclusions, GroupBy, GroupKey, GroupPlan,
-    IndexProblem, LocalBackend, LockKind, PruneOptions, PruneReport, Rate, ReadData, RepairOptions,
-    RepairReport, RepoError, RepoLock, Repository, RestoreAction, RestoreFilter, RestoreOptions,
-    RestorePlan, RetentionPolicy, RetryEvent, RetryPolicy, RetryingBackend, S3Backend, S3Config,
-    S3Credentials, SftpBackend, SftpConfig, ThrottledBackend,
+    Backend, BackupOptions, BackupProgress, BackupSummary, CheckOptions, CheckReport, DiffChange,
+    DiffReport, DrillOptions, DrillOutcome, DrillReport, DrillSample, EntryKind, Exclusions,
+    GroupBy, GroupKey, GroupPlan, IndexProblem, LocalBackend, LockKind, PruneOptions, PruneReport,
+    Rate, ReadData, RepairOptions, RepairReport, RepoError, RepoLock, Repository, RestoreAction,
+    RestoreFilter, RestoreOptions, RestorePlan, RetentionPolicy, RetryEvent, RetryPolicy,
+    RetryingBackend, S3Backend, S3Config, S3Credentials, SftpBackend, SftpConfig, ThrottledBackend,
 };
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
@@ -205,6 +205,23 @@ enum Command {
         dry_run: bool,
         /// Do not lock the repository, for one that cannot be written to (a read-only copy).
         /// A prune running at the same time could then remove data this restore needs.
+        #[arg(long)]
+        no_lock: bool,
+    },
+    /// Show what changed between two snapshots: + added, - removed, M modified contents, U
+    /// only permissions, owner or time, T another type (a file that became a folder...). Folders
+    /// end in /. Only trees are read, never file data, and branches that did not change are not
+    /// even opened, so comparing two backups of a large folder is quick.
+    ///
+    /// The bytes added and removed are file sizes: a modified file counts its old size as
+    /// removed and its new size as added, whatever part of it changed.
+    Diff {
+        /// The older snapshot: id (or a unique prefix of it), or `latest`.
+        old: String,
+        /// The newer snapshot: id (or a unique prefix of it), or `latest`.
+        new: String,
+        /// Do not lock the repository, for one that cannot be written to (a read-only copy).
+        /// A prune running at the same time could then make trees look missing.
         #[arg(long)]
         no_lock: bool,
     },
@@ -673,6 +690,65 @@ fn drill_text(id: &ks_core::ObjectId, snapshot: &Snapshot, report: &DrillReport)
     } else {
         format!("{} failed the drill", format::count(failures, "file"))
     });
+    lines
+}
+
+fn diff_text(
+    old: (&ks_core::ObjectId, &Snapshot),
+    new: (&ks_core::ObjectId, &Snapshot),
+    report: &DiffReport,
+) -> Vec<String> {
+    let mut lines: Vec<String> = report
+        .entries
+        .iter()
+        .map(|entry| {
+            let mark = match entry.change {
+                DiffChange::Added => '+',
+                DiffChange::Removed => '-',
+                DiffChange::Modified => 'M',
+                DiffChange::Metadata => 'U',
+                DiffChange::TypeChanged => 'T',
+            };
+            let slash = if entry.dir { "/" } else { "" };
+            format!("{mark} {}{slash}", String::from_utf8_lossy(&entry.path))
+        })
+        .collect();
+    let describe = |(id, snapshot): (&ks_core::ObjectId, &Snapshot)| {
+        format!(
+            "{} ({} from {})",
+            &id.to_hex()[..8],
+            snapshot.hostname,
+            format::utc(snapshot.time.sec)
+        )
+    };
+    lines.push(format!(
+        "from snapshot {} to {}:",
+        describe(old),
+        describe(new)
+    ));
+    if report.is_empty() {
+        lines.push("no differences".to_owned());
+        return lines;
+    }
+    let mut kinds = Vec::new();
+    for (change, label) in [
+        (DiffChange::Added, "added"),
+        (DiffChange::Removed, "removed"),
+        (DiffChange::Modified, "modified"),
+        (DiffChange::Metadata, "metadata only"),
+        (DiffChange::TypeChanged, "type changed"),
+    ] {
+        let count = report.count(change);
+        if count > 0 {
+            kinds.push(format!("{count} {label}"));
+        }
+    }
+    lines.push(format!(
+        "{}; {} of files added or changed, {} removed or replaced",
+        kinds.join(", "),
+        format::bytes(report.added_bytes),
+        format::bytes(report.removed_bytes)
+    ));
     lines
 }
 
@@ -1886,6 +1962,34 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        Command::Diff { old, new, no_lock } => {
+            let repo = open(&cli)?;
+            let held = if *no_lock {
+                None
+            } else {
+                Some(lock(&repo, LockKind::Shared)?)
+            };
+            let result = repo
+                .find_snapshot(old)
+                .and_then(|old| Ok((old, repo.find_snapshot(new)?)))
+                .and_then(|(old, new)| {
+                    let report = ks_repo::diff(
+                        &repo,
+                        &old.1.tree,
+                        &new.1.tree,
+                        held.as_ref().map(RepoLock::monitor).as_ref(),
+                    )?;
+                    Ok((old, new, report))
+                });
+            if let Some(held) = held {
+                release(held);
+            }
+            let ((old_id, old), (new_id, new), report) =
+                result.map_err(|error| error.to_string())?;
+            for line in diff_text((&old_id, &old), (&new_id, &new), &report) {
+                writeln!(out, "{line}").map_err(print_error)?;
+            }
+        }
         Command::Key { action } => key::run(&cli, action, &mut out)?,
         Command::Repair {
             what:
@@ -1954,6 +2058,58 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_diff_lists_marks_folders_and_sums_up() {
+        use ks_repo::DiffEntry;
+        let id = ks_core::ObjectId::from_bytes([7; 32]);
+        let snapshot = Snapshot::new(
+            Timestamp { sec: 0, nsec: 0 },
+            "laptop".to_owned(),
+            vec![b"/home/alice".to_vec()],
+            vec![],
+            id,
+        );
+        let entry = |path: &[u8], change, dir| DiffEntry {
+            path: path.to_vec(),
+            change,
+            dir,
+        };
+        let report = DiffReport {
+            entries: vec![
+                entry(b"/home/alice/docs", DiffChange::Added, true),
+                entry(b"/home/alice/docs/a.txt", DiffChange::Added, false),
+                entry(b"/home/alice/b.txt", DiffChange::Modified, false),
+                entry(b"/home/alice/run.sh", DiffChange::Metadata, false),
+                entry(b"/home/alice/old", DiffChange::Removed, false),
+                entry(b"/home/alice/x", DiffChange::TypeChanged, true),
+            ],
+            added_bytes: 2048,
+            removed_bytes: 0,
+            trees_read: 4,
+        };
+        let lines = diff_text((&id, &snapshot), (&id, &snapshot), &report);
+        assert_eq!(
+            &lines[..6],
+            [
+                "+ /home/alice/docs/",
+                "+ /home/alice/docs/a.txt",
+                "M /home/alice/b.txt",
+                "U /home/alice/run.sh",
+                "- /home/alice/old",
+                "T /home/alice/x/",
+            ]
+        );
+        assert!(lines[6].starts_with("from snapshot 07070707 (laptop from "));
+        assert!(
+            lines[7]
+                .starts_with("2 added, 1 removed, 1 modified, 1 metadata only, 1 type changed;"),
+            "{}",
+            lines[7]
+        );
+        let quiet = diff_text((&id, &snapshot), (&id, &snapshot), &DiffReport::default());
+        assert_eq!(quiet.last().map(String::as_str), Some("no differences"));
+    }
 
     #[test]
     fn the_drill_sample_is_a_number_of_files_or_a_percentage() {

@@ -544,6 +544,7 @@ impl Config {
             | Command::Snapshots
             | Command::Ls { .. }
             | Command::Restore { .. }
+            | Command::Diff { .. }
             | Command::Key { .. }
             | Command::Repair { .. }
             | Command::Unlock { .. }
