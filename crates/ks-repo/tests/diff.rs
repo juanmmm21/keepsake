@@ -4,7 +4,6 @@
 // Fichero de pruebas: las funciones auxiliares fuera de `#[test]` también pueden abortar.
 #![allow(clippy::unwrap_used)]
 
-use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -249,8 +248,12 @@ fn branches_with_the_same_tree_are_not_opened() {
     assert_eq!(report.trees_read, 2 * (setup.depth() + 1) + 2);
 }
 
+// APFS no admite nombres que no sean UTF-8 y trata igual las dos formas de «é»: solo en Linux.
+#[cfg(target_os = "linux")]
 #[test]
 fn names_are_compared_as_raw_bytes() {
+    use std::ffi::OsStr;
+
     let mut setup = Setup::new();
     let nfc = OsStr::from_bytes(b"caf\xc3\xa9");
     let nfd = OsStr::from_bytes(b"cafe\xcc\x81");
