@@ -1446,3 +1446,287 @@ fn s3_credentials_can_come_from_a_private_file_instead_of_the_environment() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("not-the-secret"), "{stderr}");
 }
+
+/// `keepsake schedule` con una carpeta de casa y de configuración falsas: nunca toca los
+/// temporizadores de quien lanza las pruebas.
+fn schedule(env: &Env, config: &Path, args: &[&OsStr], path: Option<&OsStr>) -> Output {
+    let home = env.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_keepsake"));
+    command
+        .arg("--config")
+        .arg(config)
+        .arg("--profile")
+        .arg("daily")
+        .arg("schedule")
+        .args(args)
+        .env_remove("KEEPSAKE_REPOSITORY")
+        .env_remove("KEEPSAKE_PASSWORD_FILE")
+        .env_remove("KEEPSAKE_PROFILE")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"));
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    command.output().unwrap()
+}
+
+fn scheduled_profile(env: &Env, extra: &str) -> PathBuf {
+    let src = env.root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("notes.txt"), b"notes").unwrap();
+    let config = env.root.join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[profiles.daily]\n\
+             repository = {:?}\n\
+             password-file = {:?}\n\
+             cache-dir = {:?}\n\
+             [profiles.daily.backup]\n\
+             paths = [{:?}]\n\
+             [profiles.daily.forget]\n\
+             keep-last = 1\n\
+             {extra}",
+            env.repo.to_str().unwrap(),
+            env.password.to_str().unwrap(),
+            env.cache.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    config
+}
+
+fn stdout_of(output: &Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+/// Los `ExecStart=` de una unidad, partidos en palabras (las rutas de las pruebas no llevan
+/// espacios, así que no hay comillas).
+fn exec_starts(unit: &str) -> Vec<Vec<String>> {
+    unit.lines()
+        .filter_map(|line| line.strip_prefix("ExecStart="))
+        .map(|line| line.split(' ').map(str::to_owned).collect())
+        .collect()
+}
+
+#[test]
+fn schedule_writes_units_whose_commands_back_up_and_maintain() {
+    let env = Env::new();
+    env.ok(&[os("init")]);
+    let config = scheduled_profile(
+        &env,
+        "[profiles.daily.schedule]\nbackup = \"daily 02:30\"\nmaintenance = \"weekly sun 04:00\"\n",
+    );
+    let dir = env.root.join("units");
+    let args = [os("--system"), os("systemd"), os("--dir"), dir.as_os_str()];
+    let first = stdout_of(&schedule(&env, &config, &args, None));
+    assert!(first.contains("wrote"), "{first}");
+    assert!(first.contains("backup: daily at 02:30"), "{first}");
+    assert!(
+        first.contains("maintenance: weekly on Sun at 04:00"),
+        "{first}"
+    );
+    let again = stdout_of(&schedule(&env, &config, &args, None));
+    assert_eq!(again.matches("unchanged").count(), 4, "{again}");
+    assert!(!again.contains("wrote"), "{again}");
+
+    let backup = fs::read_to_string(dir.join("keepsake-daily-backup.service")).unwrap();
+    let maintenance = fs::read_to_string(dir.join("keepsake-daily-maintenance.service")).unwrap();
+    let timer = fs::read_to_string(dir.join("keepsake-daily-maintenance.timer")).unwrap();
+    assert!(timer.contains("OnCalendar=Sun *-*-* 04:00:00"), "{timer}");
+
+    // Lo que lanzaría systemd, lanzado a mano: una copia y después forget, prune y check.
+    let mut commands = exec_starts(&backup);
+    commands.extend(exec_starts(&maintenance));
+    assert_eq!(commands.len(), 4, "{backup}{maintenance}");
+    for words in commands {
+        let output = Command::new(&words[0])
+            .args(&words[1..])
+            .env_remove("KEEPSAKE_REPOSITORY")
+            .env_remove("KEEPSAKE_PASSWORD_FILE")
+            .env_remove("KEEPSAKE_CACHE_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{words:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let snapshots = env.ok(&[os("snapshots")]);
+    assert_eq!(snapshots.matches("src").count(), 1, "{snapshots}");
+
+    // systemd los entiende: ni errores ni avisos sobre estos ficheros.
+    #[cfg(target_os = "linux")]
+    {
+        let files: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        match Command::new("systemd-analyze")
+            .arg("verify")
+            .args(&files)
+            .output()
+        {
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{stderr}");
+                assert!(
+                    !stderr.contains(dir.to_str().unwrap()) && !stderr.contains("keepsake-daily"),
+                    "{stderr}"
+                );
+            }
+            Err(error) => eprintln!("systemd-analyze not available ({error}), not verified"),
+        }
+    }
+
+    // Otro fichero con el mismo nombre que no escribió keepsake no se pisa.
+    fs::write(dir.join("keepsake-daily-backup.timer"), "[Timer]\n").unwrap();
+    let output = schedule(&env, &config, &args, None);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("did not write it"));
+    assert_eq!(
+        fs::read_to_string(dir.join("keepsake-daily-backup.timer")).unwrap(),
+        "[Timer]\n"
+    );
+}
+
+#[test]
+fn launchd_agents_are_printed_and_lint_clean() {
+    let env = Env::new();
+    let config = scheduled_profile(
+        &env,
+        "[profiles.daily.schedule]\nbackup = [\"hourly :10\", \"daily 12:00\"]\n\
+         maintenance = \"monthly 1 05:00\"\n",
+    );
+    let printed = stdout_of(&schedule(
+        &env,
+        &config,
+        &[os("--system"), os("launchd"), os("--print")],
+        None,
+    ));
+    assert!(
+        printed.contains("# keepsake.daily.backup.plist\n"),
+        "{printed}"
+    );
+    assert!(printed.contains("<string>/bin/sh</string>"), "{printed}");
+    assert!(printed.contains(&format!(
+        "<string>{}</string>",
+        fs::canonicalize(&config).unwrap().display()
+    )));
+    // --print no escribe nada, ni la carpeta del registro.
+    assert!(!env.root.join("home").join("Library").exists());
+
+    let dir = env.root.join("agents");
+    stdout_of(&schedule(
+        &env,
+        &config,
+        &[os("--system"), os("launchd"), os("--dir"), dir.as_os_str()],
+        None,
+    ));
+    #[cfg(target_os = "macos")]
+    for name in [
+        "keepsake.daily.backup.plist",
+        "keepsake.daily.maintenance.plist",
+    ] {
+        let output = Command::new("plutil")
+            .arg("-lint")
+            .arg(dir.join(name))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    let agent = fs::read_to_string(dir.join("keepsake.daily.backup.plist")).unwrap();
+    assert!(agent.starts_with("<?xml"), "{agent}");
+    assert_eq!(agent.matches("<dict>").count(), 4, "{agent}");
+}
+
+#[test]
+fn schedule_refuses_a_profile_that_would_wait_for_a_passphrase() {
+    let env = Env::new();
+    let config = scheduled_profile(&env, "[profiles.daily.schedule]\nbackup = \"daily\"\n");
+    let text = fs::read_to_string(&config).unwrap();
+    let without_password: String = text
+        .lines()
+        .filter(|line| !line.starts_with("password-file"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(&config, without_password).unwrap();
+    let dir = env.root.join("units");
+    let output = schedule(&env, &config, &[os("--dir"), dir.as_os_str()], None);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("password-file"), "{stderr}");
+    assert!(!dir.exists());
+
+    let output = Command::new(env!("CARGO_BIN_EXE_keepsake"))
+        .arg("schedule")
+        .env_remove("KEEPSAKE_PROFILE")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("needs --profile"));
+}
+
+#[test]
+fn schedule_enable_starts_the_timers_with_the_system_tool() {
+    let env = Env::new();
+    let config = scheduled_profile(
+        &env,
+        "[profiles.daily.schedule]\nbackup = \"daily 02:30\"\nmaintenance = \"weekly\"\n",
+    );
+    // Un systemctl o launchctl falso que solo apunta con qué se le llamó.
+    let tool = if cfg!(target_os = "macos") {
+        "launchctl"
+    } else {
+        "systemctl"
+    };
+    let bin = env.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let calls = env.root.join("calls");
+    fs::write(
+        bin.join(tool),
+        format!("#!/bin/sh\necho \"$@\" >> {}\n", calls.display()),
+    )
+    .unwrap();
+    fs::set_permissions(bin.join(tool), Permissions::from_mode(0o755)).unwrap();
+    let mut path = OsString::from(&bin);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+
+    let out = stdout_of(&schedule(&env, &config, &[os("--enable")], Some(&path)));
+    assert!(out.contains("started"), "{out}");
+    let calls = fs::read_to_string(calls).unwrap();
+    let home = env.root.join("home");
+    if cfg!(target_os = "macos") {
+        let agents = home.join("Library").join("LaunchAgents");
+        assert!(agents.join("keepsake.daily.backup.plist").exists());
+        assert!(
+            calls.contains(&format!(
+                "{}",
+                agents.join("keepsake.daily.maintenance.plist").display()
+            )),
+            "{calls}"
+        );
+        assert!(calls.contains("bootstrap gui/"), "{calls}");
+    } else {
+        let units = home.join(".config").join("systemd").join("user");
+        assert!(units.join("keepsake-daily-backup.service").exists());
+        assert_eq!(
+            calls,
+            "--user daemon-reload\n--user enable --now keepsake-daily-backup.timer \
+             keepsake-daily-maintenance.timer\n"
+        );
+    }
+}
