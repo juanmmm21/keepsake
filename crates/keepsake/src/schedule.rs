@@ -70,6 +70,8 @@ pub struct ProfileSchedule {
     pub has_paths: bool,
     pub has_policy: bool,
     pub passphrase: PassphraseSource,
+    /// El perfil tiene sección `drill`: el mantenimiento acaba con un simulacro.
+    pub drill: bool,
     /// El perfil tiene `stale-after`: se programa también `last-backup` cada hora.
     pub watch: bool,
 }
@@ -376,28 +378,39 @@ impl Job {
         }
     }
 
-    fn description(self, profile: &str, has_policy: bool) -> String {
+    fn description(self, profile: &str, schedule: &ProfileSchedule) -> String {
         match self {
             Self::Backup => format!("keepsake backup of profile {profile}"),
-            Self::Maintenance if has_policy => {
-                format!("keepsake forget, prune and check of profile {profile}")
+            Self::Maintenance => {
+                let names: Vec<&str> = self.steps(schedule).iter().map(|step| step[0]).collect();
+                let listed = match names.as_slice() {
+                    [.., last] if names.len() > 1 => {
+                        format!("{} and {last}", names[..names.len() - 1].join(", "))
+                    }
+                    _ => names.join(""),
+                };
+                format!("keepsake {listed} of profile {profile}")
             }
-            Self::Maintenance => format!("keepsake prune and check of profile {profile}"),
             Self::Watch => format!("keepsake check for a recent backup of profile {profile}"),
         }
     }
 
     /// Las órdenes de keepsake, una tras otra; si una falla, las siguientes no se lanzan.
-    fn steps(self, has_policy: bool) -> Vec<&'static [&'static str]> {
+    fn steps(self, schedule: &ProfileSchedule) -> Vec<&'static [&'static str]> {
         match self {
             Self::Backup => vec![&["backup"]],
             Self::Maintenance => {
                 let mut steps: Vec<&'static [&'static str]> = Vec::new();
-                if has_policy {
+                if schedule.has_policy {
                     steps.push(&["forget", "--apply"]);
                 }
                 steps.push(&["prune"]);
                 steps.push(&["check"]);
+                // El simulacro va al final: es lo que más baja, y con el repositorio roto no
+                // tiene sentido.
+                if schedule.drill {
+                    steps.push(&["drill"]);
+                }
                 steps
             }
             Self::Watch => vec![&["last-backup"]],
@@ -544,14 +557,14 @@ pub fn systemd_units(
 ) -> Result<Vec<UnitFile>, String> {
     let mut files = Vec::new();
     for (job, calendars) in jobs(schedule) {
-        let description = job.description(&invocation.profile, schedule.has_policy);
+        let description = job.description(&invocation.profile, schedule);
         let mut service = header("#", &invocation.profile);
         service.push_str(&format!(
             "[Unit]\nDescription={description}\n\n[Service]\nType=oneshot\n"
         ));
         // Varios `ExecStart=` en un servicio de un solo disparo van en orden y paran en el
         // primero que falla: un prune no corre tras un forget roto.
-        for step in job.steps(schedule.has_policy) {
+        for step in job.steps(schedule) {
             let args = invocation
                 .args(step)
                 .iter()
@@ -590,7 +603,7 @@ pub fn launchd_agents(
     let mut files = Vec::new();
     for (job, calendars) in jobs(schedule) {
         let label = launchd_label(invocation, job);
-        let steps = job.steps(schedule.has_policy);
+        let steps = job.steps(schedule);
         // launchd lanza un solo programa: con varios pasos, `/bin/sh -c` los encadena con `&&`
         // para que paren en el primero que falla, igual que en systemd.
         let program: Vec<String> = match steps.as_slice() {
@@ -802,8 +815,7 @@ pub fn run(
 
     if !schedule.maintenance.is_empty() && !schedule.has_policy {
         eprintln!(
-            "note: maintenance runs only prune and check: forget needs keep-* rules in \
-             [profiles.{name}.forget]"
+            "note: maintenance runs no forget: it needs keep-* rules in [profiles.{name}.forget]"
         );
     }
     if schedule.passphrase == PassphraseSource::Keyring && system == System::Systemd {
@@ -986,6 +998,7 @@ mod tests {
             has_paths: true,
             has_policy,
             passphrase: PassphraseSource::FileOrCommand,
+            drill: false,
             watch: false,
         }
     }
@@ -1181,6 +1194,28 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert!(!files[0].contents.contains("forget"));
         assert!(files[0].contents.contains("prune and check"));
+    }
+
+    #[test]
+    fn a_drill_closes_the_maintenance() {
+        let mut with_drill = schedule(&[], &["weekly sun 04:00"], true);
+        with_drill.drill = true;
+        let files = systemd_units(&invocation(), &with_drill).unwrap();
+        let service = &files[0].contents;
+        assert!(
+            service.contains("forget, prune, check and drill of profile home"),
+            "{service}"
+        );
+        let steps: Vec<&str> = service
+            .lines()
+            .filter_map(|line| line.strip_prefix("ExecStart="))
+            .collect();
+        assert_eq!(steps.len(), 4);
+        assert!(steps[3].ends_with("--profile home drill"), "{steps:?}");
+
+        with_drill.has_policy = false;
+        let files = systemd_units(&invocation(), &with_drill).unwrap();
+        assert!(files[0].contents.contains("prune, check and drill"));
     }
 
     #[test]

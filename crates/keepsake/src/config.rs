@@ -13,7 +13,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ks_repo::GroupBy;
+use ks_repo::{DrillSample, GroupBy};
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
 use toml::Spanned;
@@ -64,6 +64,8 @@ pub struct Profile {
     prune: PruneSection,
     #[serde(default)]
     check: CheckSection,
+    /// Con la sección, aunque esté vacía, el mantenimiento programado acaba con un simulacro.
+    drill: Option<DrillSection>,
     #[serde(default)]
     schedule: ScheduleSection,
     notify: Option<NotifySection>,
@@ -119,6 +121,44 @@ struct PruneSection {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct CheckSection {
     read_data: Option<ReadData>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct DrillSection {
+    sample: Option<Sample>,
+}
+
+/// `sample = 20` (ficheros) o `"5%"` (un porcentaje de ellos).
+#[derive(Debug)]
+struct Sample(DrillSample);
+
+impl<'de> Deserialize<'de> for Sample {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SampleVisitor;
+
+        impl Visitor<'_> for SampleVisitor {
+            type Value = Sample;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a number of files such as 20 or a percentage such as \"5%\"")
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<Sample, E> {
+                crate::parse_sample(text).map(Sample).map_err(E::custom)
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Sample, E> {
+                self.visit_str(&value.to_string())
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Sample, E> {
+                self.visit_str(&value.to_string())
+            }
+        }
+
+        deserializer.deserialize_any(SampleVisitor)
+    }
 }
 
 /// Sin `command` no hay sección: un plazo sin nadie a quien avisar no serviría de nada.
@@ -370,6 +410,7 @@ impl Config {
                 .notify
                 .as_ref()
                 .is_some_and(|notify| notify.stale_after.is_some()),
+            drill: profile.drill.is_some(),
             backup: Vec::new(),
             maintenance: Vec::new(),
         };
@@ -483,6 +524,14 @@ impl Config {
             }
             Command::Check { read_data, .. } => {
                 fill(read_data, profile.check.read_data.map(|percent| percent.0));
+            }
+            Command::Drill { sample, host, .. } => {
+                fill(
+                    sample,
+                    profile.drill.and_then(|drill| drill.sample).map(|s| s.0),
+                );
+                // Las instantáneas de este equipo llevan el nombre que les pone la copia.
+                fill(host, profile.backup.host);
             }
             Command::Schedule(args) => {
                 args.profile = Some(ProfileSchedule {
@@ -736,6 +785,49 @@ s3-region = "eu-west-1"
             };
             assert_eq!(*read_data, Some(expected), "{value}");
         }
+    }
+
+    #[test]
+    fn drill_takes_its_sample_and_the_backup_host_from_the_profile() {
+        let text = "[profiles.a.backup]\nhost = \"laptop\"\n[profiles.a.drill]\nsample = 7\n";
+        let cli = applied(text, "a", &["keepsake", "drill"]).unwrap();
+        let Command::Drill { sample, host, .. } = &cli.command else {
+            panic!("not a drill: {:?}", cli.command);
+        };
+        assert_eq!(*sample, Some(DrillSample::Files(7)));
+        assert_eq!(host.as_deref(), Some("laptop"));
+
+        let text = "[profiles.a.drill]\nsample = \"5%\"\n";
+        let cli = applied(text, "a", &["keepsake", "drill", "--sample", "3"]).unwrap();
+        let Command::Drill { sample, host, .. } = &cli.command else {
+            panic!("not a drill");
+        };
+        assert_eq!(*sample, Some(DrillSample::Files(3)));
+        assert_eq!(*host, None);
+        let cli = applied(text, "a", &["keepsake", "drill"]).unwrap();
+        let Command::Drill { sample, .. } = &cli.command else {
+            panic!("not a drill");
+        };
+        assert_eq!(*sample, Some(DrillSample::Share(0.05)));
+
+        for bad in ["0", "\"lots\"", "-2", "\"0%\""] {
+            let text = format!("[profiles.a.drill]\nsample = {bad}\n");
+            let error = applied(&text, "a", &["keepsake", "drill"]).unwrap_err();
+            assert!(error.contains("line 2"), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_drill_section_adds_the_drill_to_the_scheduled_maintenance() {
+        let schedule_of = |text: &str| {
+            let cli = applied(text, "a", &["keepsake", "schedule"]).unwrap();
+            let Command::Schedule(args) = cli.command else {
+                panic!("not a schedule");
+            };
+            args.profile.unwrap()
+        };
+        assert!(!schedule_of("[profiles.a]\n").drill);
+        assert!(schedule_of("[profiles.a.drill]\n").drill);
     }
 
     fn error_of(text: &str) -> String {

@@ -17,13 +17,13 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
-use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Timestamp};
+use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Snapshot, Timestamp};
 use ks_repo::{
-    Backend, BackupOptions, BackupProgress, BackupSummary, CheckOptions, CheckReport, Exclusions,
-    GroupBy, GroupKey, GroupPlan, IndexProblem, LocalBackend, LockKind, PruneOptions, PruneReport,
-    Rate, ReadData, RepairOptions, RepairReport, RepoError, RepoLock, Repository, RetentionPolicy,
-    RetryEvent, RetryPolicy, RetryingBackend, S3Backend, S3Config, S3Credentials, SftpBackend,
-    SftpConfig, ThrottledBackend,
+    Backend, BackupOptions, BackupProgress, BackupSummary, CheckOptions, CheckReport, DrillOptions,
+    DrillOutcome, DrillReport, DrillSample, Exclusions, GroupBy, GroupKey, GroupPlan, IndexProblem,
+    LocalBackend, LockKind, PruneOptions, PruneReport, Rate, ReadData, RepairOptions, RepairReport,
+    RepoError, RepoLock, Repository, RetentionPolicy, RetryEvent, RetryPolicy, RetryingBackend,
+    S3Backend, S3Config, S3Credentials, SftpBackend, SftpConfig, ThrottledBackend,
 };
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
@@ -255,6 +255,32 @@ enum Command {
         #[arg(long)]
         no_lock: bool,
     },
+    /// Restore drill: restore a random sample of a snapshot's files in memory and compare them
+    /// byte by byte with the files on disk. Nothing is written, to the disk or to the repository.
+    ///
+    /// Every chosen file is read back from the repository, decrypted and checked as a restore
+    /// would. A file that changed on disk since the backup (other size or modification time) or
+    /// that is gone is only restored, not compared, and is not an error. Errors are files that
+    /// would not restore: missing or damaged data, or a file with the same size and time on disk
+    /// but other contents. Exits with 1 if there is any.
+    Drill {
+        /// Snapshot id (or a unique prefix of it), or `latest`. Defaults to the newest snapshot
+        /// of --host.
+        snapshot: Option<String>,
+        /// How many files to restore: a number of files (20) or a percentage of them ("5%").
+        /// Empty files are left out. Defaults to 20.
+        #[arg(long, value_name = "FILES|PERCENT%", value_parser = parse_sample)]
+        sample: Option<DrillSample>,
+        /// Host whose snapshots were taken on this machine, so their files can be compared with
+        /// the disk (defaults to this machine's name, or the profile's backup host). Snapshots
+        /// of other hosts are only restored in memory.
+        #[arg(long)]
+        host: Option<String>,
+        /// Do not lock the repository, for one that cannot be written to (a read-only copy).
+        /// A prune running at the same time could then make data look missing.
+        #[arg(long)]
+        no_lock: bool,
+    },
     /// Manage the passphrases that open the repository, and export or import its key.
     Key {
         #[command(subcommand)]
@@ -269,7 +295,7 @@ enum Command {
     ///
     /// The times come from the profile's `schedule` section: `backup = "daily 02:30"` and,
     /// optionally, `maintenance = "weekly sun 04:00"` (forget --apply, prune and check, one after
-    /// the other). Each can be a list; the forms are hourly [:MM], daily [HH:MM], weekly [DAY]
+    /// the other, then drill if the profile has a `drill` section). Each can be a list; the forms are hourly [:MM], daily [HH:MM], weekly [DAY]
     /// [HH:MM] and monthly [1-28] [HH:MM], in local time. systemd catches up on a run missed while
     /// the machine was off; launchd only on one missed while it was asleep. systemd user timers
     /// only run while you are logged in, unless lingering is on (loginctl enable-linger).
@@ -544,6 +570,87 @@ fn parse_percent(text: &str) -> Result<f64, String> {
     Ok(percent / 100.0)
 }
 
+/// `20` son ficheros; `5%`, un porcentaje de ellos.
+fn parse_sample(text: &str) -> Result<DrillSample, String> {
+    if text.trim_end().ends_with('%') {
+        return parse_percent(text).map(DrillSample::Share);
+    }
+    match text.trim().parse::<u64>() {
+        Ok(0) => Err("the sample needs at least one file".to_owned()),
+        Ok(files) => Ok(DrillSample::Files(files)),
+        Err(_) => Err(format!(
+            "{text:?} is not a number of files (20) or a percentage (\"5%\")"
+        )),
+    }
+}
+
+fn drill_text(id: &ks_core::ObjectId, snapshot: &Snapshot, report: &DrillReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for file in &report.files {
+        let path = String::from_utf8_lossy(&file.path);
+        let line = match &file.outcome {
+            DrillOutcome::Identical => continue,
+            DrillOutcome::Changed => {
+                format!("note: {path} changed on disk since the backup, restored but not compared")
+            }
+            DrillOutcome::Missing => {
+                format!("note: {path} is no longer on disk, restored but not compared")
+            }
+            DrillOutcome::NotCompared { reason } => {
+                format!("note: {path} restored but not compared: {reason}")
+            }
+            DrillOutcome::Differs { offset } => format!(
+                "error: {path} differs from the backup from byte {offset}, with the same size and \
+                 modification time on disk"
+            ),
+            DrillOutcome::Unrestorable { error } => {
+                format!("error: {path} cannot be restored: {error}")
+            }
+        };
+        lines.push(line);
+    }
+    let mut kinds = vec![format!(
+        "{} identical",
+        report.count(|outcome| *outcome == DrillOutcome::Identical)
+    )];
+    for (count, label) in [
+        (
+            report.count(|outcome| *outcome == DrillOutcome::Changed),
+            "changed since the backup",
+        ),
+        (
+            report.count(|outcome| *outcome == DrillOutcome::Missing),
+            "gone from disk",
+        ),
+        (
+            report.count(|outcome| matches!(outcome, DrillOutcome::NotCompared { .. })),
+            "not compared",
+        ),
+        (report.failures(), "failed"),
+    ] {
+        if count > 0 {
+            kinds.push(format!("{count} {label}"));
+        }
+    }
+    lines.push(format!(
+        "drilled snapshot {} of {} from {}: restored {} of {} in memory ({}): {}",
+        &id.to_hex()[..8],
+        snapshot.hostname,
+        format::utc(snapshot.time.sec),
+        report.files.len(),
+        format::count(report.candidates, "file"),
+        format::bytes(report.bytes_restored),
+        kinds.join(", ")
+    ));
+    let failures = report.failures() as u64;
+    lines.push(if failures == 0 {
+        "no errors found".to_owned()
+    } else {
+        format!("{} failed the drill", format::count(failures, "file"))
+    });
+    lines
+}
+
 fn check_text(report: &CheckReport) -> Vec<String> {
     let mut lines: Vec<String> = report
         .findings
@@ -771,6 +878,7 @@ fn watched_command(command: &Command) -> Option<&'static str> {
         Command::Forget { .. } => Some("forget"),
         Command::Prune { .. } => Some("prune"),
         Command::Check { .. } => Some("check"),
+        Command::Drill { .. } => Some("drill"),
         _ => None,
     }
 }
@@ -1578,6 +1686,80 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        Command::Drill {
+            snapshot: query,
+            sample,
+            host,
+            no_lock,
+        } => {
+            let repo = open(&cli)?;
+            let held = if *no_lock {
+                None
+            } else {
+                Some(lock(&repo, LockKind::Shared)?)
+            };
+            let host = host.clone().unwrap_or_else(this_host);
+            let found = match query {
+                Some(query) => repo.find_snapshot(query).map_err(|error| error.to_string()),
+                // Sin instantánea: la última de este equipo, que es la que se puede comparar con
+                // su disco (en un repositorio compartido, la última de todas puede ser de otro).
+                None => repo
+                    .snapshots()
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .rfind(|(_, snapshot)| snapshot.hostname == host)
+                    .ok_or_else(|| {
+                        format!("no snapshot of host {host:?}; give a snapshot id or --host")
+                    }),
+            };
+            let (id, snapshot) = match found {
+                Ok(found) => found,
+                Err(error) => {
+                    if let Some(held) = held {
+                        release(held);
+                    }
+                    return Err(error);
+                }
+            };
+            let compare = snapshot.hostname == host;
+            if !compare {
+                eprintln!(
+                    "note: snapshot {} is of host {:?}, not {host:?}: its files are restored in \
+                     memory but not compared with this disk",
+                    &id.to_hex()[..8],
+                    snapshot.hostname
+                );
+            }
+            let options = DrillOptions {
+                sample: sample.unwrap_or_default(),
+                compare,
+            };
+            let result = ks_repo::drill(
+                &repo,
+                &snapshot,
+                held.as_ref().map(RepoLock::monitor).as_ref(),
+                &options,
+            );
+            if let Some(held) = held {
+                release(held);
+            }
+            let report = result.map_err(|error| error.to_string())?;
+            if report.candidates == 0 {
+                writeln!(
+                    out,
+                    "snapshot {} has no file with contents to restore",
+                    &id.to_hex()[..8]
+                )
+                .map_err(print_error)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            for line in drill_text(&id, &snapshot, &report) {
+                writeln!(out, "{line}").map_err(print_error)?;
+            }
+            if report.failures() > 0 {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         Command::Key { action } => key::run(&cli, action, &mut out)?,
         Command::Repair {
             what:
@@ -1641,4 +1823,20 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_drill_sample_is_a_number_of_files_or_a_percentage() {
+        assert_eq!(parse_sample("20"), Ok(DrillSample::Files(20)));
+        assert_eq!(parse_sample(" 3 "), Ok(DrillSample::Files(3)));
+        assert_eq!(parse_sample("5%"), Ok(DrillSample::Share(0.05)));
+        assert_eq!(parse_sample("100 %"), Ok(DrillSample::Share(1.0)));
+        for bad in ["0", "-1", "lots", "0%", "150%", ""] {
+            assert!(parse_sample(bad).is_err(), "{bad:?}");
+        }
+    }
 }
