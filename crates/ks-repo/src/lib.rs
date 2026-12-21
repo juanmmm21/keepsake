@@ -50,7 +50,7 @@ pub use retention::{
     GroupBy, GroupKey, GroupPlan, KeepReason, RetentionError, RetentionPolicy, Verdict,
 };
 pub use retry::{RetryEvent, RetryNotifier, RetryPolicy, RetryingBackend};
-pub use s3::{S3Backend, S3Config, S3UrlError};
+pub use s3::{S3Backend, S3Config, S3Credentials, S3UrlError};
 pub use sftp::{SftpBackend, SftpConfig, SftpUrlError};
 pub use throttle::{Rate, ThrottledBackend};
 pub use walk::walk;

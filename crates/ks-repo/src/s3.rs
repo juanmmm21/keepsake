@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use opendal::layers::TimeoutLayer;
 use opendal::{ErrorKind, Operator, blocking, options, services};
+use zeroize::Zeroizing;
 
 use crate::backend::{Backend, BackendError, BackendResult, check_range};
 use crate::layout::{LISTED_DIRS, ObjectKind, ObjectRef};
@@ -37,8 +38,31 @@ pub const PART_SIZE: usize = 5 * 1024 * 1024;
 /// trozos sin copiarlos), así que no cuesta memoria de más.
 const PARTS_IN_FLIGHT: usize = 3;
 
-/// Dónde está el repositorio. Las credenciales no van aquí: salen del entorno estándar de AWS
-/// (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`...).
+/// Credenciales dadas a propósito (un fichero privado o el llavero del sistema). El secreto se
+/// borra de la memoria al soltarlo y nunca sale en `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct S3Credentials {
+    pub access_key_id: String,
+    pub secret_access_key: Zeroizing<String>,
+    pub session_token: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for S3Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Credentials")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"<redacted>")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Dónde está el repositorio y, si se dan, con qué credenciales. Sin ellas salen del entorno
+/// estándar de AWS (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+/// `AWS_PROFILE`...).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct S3Config {
     /// Con esquema: `https://backup.example.com` o `http://127.0.0.1:9000`.
@@ -51,6 +75,8 @@ pub struct S3Config {
     /// `https://bucket.endpoint/...` en vez de `https://endpoint/bucket/...` (estilo de ruta, el
     /// que entienden todos los compatibles).
     pub virtual_host_style: bool,
+    /// `None`: las del entorno de AWS. Con ellas, mandan sobre las del entorno.
+    pub credentials: Option<S3Credentials>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -103,6 +129,7 @@ impl S3Config {
             prefix: prefix.join("/"),
             region: None,
             virtual_host_style: false,
+            credentials: None,
         })
     }
 
@@ -152,6 +179,15 @@ impl S3Backend {
         }
         if config.virtual_host_style {
             builder = builder.enable_virtual_host_style();
+        }
+        // `opendal` prueba primero las credenciales fijas y solo sin ellas mira el entorno.
+        if let Some(credentials) = &config.credentials {
+            builder = builder
+                .access_key_id(&credentials.access_key_id)
+                .secret_access_key(&credentials.secret_access_key);
+            if let Some(token) = &credentials.session_token {
+                builder = builder.session_token(token);
+            }
         }
         let runtime = runtime().map_err(|error| BackendError::Io {
             location: location.clone(),
@@ -420,6 +456,21 @@ fn after<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_never_show_their_secrets_in_debug_output() {
+        let credentials = S3Credentials {
+            access_key_id: "AKIDEXAMPLE".to_owned(),
+            secret_access_key: Zeroizing::new("wJalrXUtnFEMI-secret".to_owned()),
+            session_token: Some(Zeroizing::new("session-secret".to_owned())),
+        };
+        let mut config = S3Config::from_url("s3:backup.example.com/example-bucket").unwrap();
+        config.credentials = Some(credentials);
+        let shown = format!("{config:?}");
+        assert!(shown.contains("AKIDEXAMPLE"));
+        assert!(!shown.contains("wJalrXUtnFEMI-secret"));
+        assert!(!shown.contains("session-secret"));
+    }
 
     #[test]
     fn parses_repository_urls() {
