@@ -408,6 +408,8 @@ fn round_trip(env: &Env) -> BTreeMap<Vec<u8>, Entry> {
         target.as_os_str(),
     ]);
     assert!(!again.status.success());
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(stderr.contains("already exists"), "{stderr}");
 
     // Ninguna orden deja su bloqueo atrás.
     let unlocked = env.ok(&[os("unlock"), os("--all")]);
@@ -587,6 +589,68 @@ fn exclusions_from_flags_and_files_leave_things_out() {
     for gone in ["scratch.tmp", "out.bin", "cache/blob", "secret.txt"] {
         assert!(!listing.contains(gone), "{gone} in {listing}");
     }
+}
+
+#[test]
+fn restore_filters_previews_and_only_overwrites_when_asked() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir_all(src.join("docs")).unwrap();
+    fs::write(src.join("docs/report.txt"), b"the report").unwrap();
+    fs::write(src.join("docs/scratch.tmp"), b"scratch").unwrap();
+    fs::write(src.join("music.bin"), generated(50_000, 3)).unwrap();
+    env.ok(&[os("init")]);
+    env.ok(&[os("backup"), src.as_os_str()]);
+
+    let target = env.root.join("restored");
+    let docs = format!("{}/docs", src.display());
+    let only_docs = [
+        os("restore"),
+        os("latest"),
+        os("--target"),
+        target.as_os_str(),
+        os("--include"),
+        os(&docs),
+        os("--exclude"),
+        os("*.tmp"),
+    ];
+    let preview = env.ok(&[&only_docs[..], &[os("--dry-run")]].concat());
+    assert!(
+        preview.contains("+ ") && preview.contains("docs/report.txt  10 B"),
+        "{preview}"
+    );
+    assert!(
+        !preview.contains("scratch.tmp") && !preview.contains("music.bin"),
+        "{preview}"
+    );
+    assert!(!target.exists());
+
+    let restored = env.ok(&only_docs);
+    assert!(restored.contains("1 files"), "{restored}");
+    let report = restored_path(&target, &src).join("docs/report.txt");
+    assert_eq!(fs::read(&report).unwrap(), b"the report");
+    assert!(!restored_path(&target, &src).join("music.bin").exists());
+
+    // Encima: sin --overwrite, se dice qué choca y no se toca; con él, se sustituye.
+    fs::write(&report, b"edited").unwrap();
+    let clash = env.keepsake(&only_docs);
+    assert!(!clash.status.success());
+    let stderr = String::from_utf8_lossy(&clash.stderr);
+    assert!(stderr.contains("report.txt already exists"), "{stderr}");
+    assert!(stderr.contains("--overwrite"), "{stderr}");
+    let clash_preview = env.keepsake(&[&only_docs[..], &[os("--dry-run")]].concat());
+    assert!(!clash_preview.status.success());
+    assert!(String::from_utf8_lossy(&clash_preview.stdout).contains("! "));
+    assert_eq!(fs::read(&report).unwrap(), b"edited");
+
+    let replaced = env.ok(&[&only_docs[..], &[os("--overwrite")]].concat());
+    assert!(replaced.contains("1 replaced"), "{replaced}");
+    assert_eq!(fs::read(&report).unwrap(), b"the report");
+    let again = env.ok(&[&only_docs[..], &[os("--overwrite")]].concat());
+    assert!(again.contains("1 already identical"), "{again}");
+
+    let unlocked = env.ok(&[os("unlock"), os("--all")]);
+    assert!(unlocked.contains("0 locks removed"), "{unlocked}");
 }
 
 #[test]
