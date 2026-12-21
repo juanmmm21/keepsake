@@ -1912,6 +1912,7 @@ dependencies = [
  "keyring-core",
  "ks-core",
  "ks-repo",
+ "nix",
  "rpassword",
  "serde",
  "serde_json",
