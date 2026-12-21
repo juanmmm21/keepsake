@@ -38,6 +38,7 @@ russh = "0.65"
 jiff = "1.1"
 nix = { version = "0.31", default-features = false, features = ["signal"] }
 russh-sftp = { version = "4", features = ["raw-string"] }
+toml = "1.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
