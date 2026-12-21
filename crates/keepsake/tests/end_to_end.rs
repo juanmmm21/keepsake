@@ -1335,3 +1335,114 @@ fn a_broken_configuration_names_the_file_and_line() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("needs --profile"), "{stderr}");
 }
+
+/// Como `Env::keepsake`, pero sin `--password-file`: la frase sale de donde digan `args`.
+fn without_password_file(env: &Env, args: &[&OsStr]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_keepsake"))
+        .arg("--repo")
+        .arg(&env.repo)
+        .args(&env.extra)
+        .args(args)
+        .env_remove("KEEPSAKE_REPOSITORY")
+        .env_remove("KEEPSAKE_PASSWORD_FILE")
+        .env_remove("KEEPSAKE_PASSWORD_COMMAND")
+        .env_remove("KEEPSAKE_KEYRING")
+        .env_remove("KEEPSAKE_PROFILE")
+        .env_remove("KEEPSAKE_CONFIG")
+        .env("KEEPSAKE_CACHE_DIR", &env.cache)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn the_passphrase_can_come_from_a_command() {
+    let env = Env::new();
+    env.ok(&[os("init")]);
+    let command = format!("cat {}", env.password.display());
+    let output = without_password_file(
+        &env,
+        &[os("--password-command"), os(&command), os("snapshots")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Una orden que falla para antes de tocar nada y dice cuál era.
+    let output = without_password_file(
+        &env,
+        &[os("--password-command"), os("false"), os("snapshots")],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("password command `false` failed"),
+        "{stderr}"
+    );
+
+    // Dos fuentes a la vez es un error, no una elección en silencio.
+    let output = env.keepsake(&[os("--password-command"), os(&command), os("snapshots")]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("one way only"), "{stderr}");
+}
+
+#[test]
+#[ignore = "needs an S3 server: scripts/s3-test.sh"]
+fn s3_credentials_can_come_from_a_private_file_instead_of_the_environment() {
+    let env = Env::on_s3();
+    let credentials = env.root.join("s3.credentials");
+    private_file(
+        &credentials,
+        &format!(
+            "# test server\nexport AWS_ACCESS_KEY_ID={}\nAWS_SECRET_ACCESS_KEY=\"{}\"\n",
+            std::env::var("AWS_ACCESS_KEY_ID").unwrap(),
+            std::env::var("AWS_SECRET_ACCESS_KEY").unwrap()
+        ),
+    );
+    let run = |file: &Path, args: &[&OsStr]| {
+        Command::new(env!("CARGO_BIN_EXE_keepsake"))
+            .arg("--repo")
+            .arg(&env.repo)
+            .arg("--password-file")
+            .arg(&env.password)
+            .arg("--s3-credentials-file")
+            .arg(file)
+            .arg("--retries")
+            .arg("0")
+            .args(args)
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env_remove("KEEPSAKE_REPOSITORY")
+            .env_remove("KEEPSAKE_PASSWORD_FILE")
+            .env("KEEPSAKE_CACHE_DIR", &env.cache)
+            .output()
+            .unwrap()
+    };
+    let src = env.root.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("note.txt"), b"credentials from a file").unwrap();
+    for args in [&[os("init")][..], &[os("backup"), src.as_os_str()][..]] {
+        let output = run(&credentials, args);
+        assert!(
+            output.status.success(),
+            "keepsake {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Un fichero que otros pueden leer se rechaza, y unas credenciales malas no entran.
+    fs::set_permissions(&credentials, Permissions::from_mode(0o644)).unwrap();
+    let output = run(&credentials, &[os("snapshots")]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("chmod 600"));
+    let wrong = env.root.join("wrong.credentials");
+    private_file(
+        &wrong,
+        "AWS_ACCESS_KEY_ID=keepsake-nobody\nAWS_SECRET_ACCESS_KEY=not-the-secret\n",
+    );
+    let output = run(&wrong, &[os("snapshots")]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("not-the-secret"), "{stderr}");
+}
