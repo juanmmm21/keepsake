@@ -3,6 +3,7 @@ mod format;
 mod key;
 mod keyring;
 mod live;
+mod notify;
 mod passphrase;
 mod schedule;
 mod secrets;
@@ -134,6 +135,10 @@ struct Cli {
 
     #[command(subcommand)]
     command: Command,
+
+    /// Lo que el perfil dice de los avisos; lo rellena `Config::apply`.
+    #[arg(skip)]
+    watch: Option<notify::ProfileWatch>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -274,8 +279,23 @@ enum Command {
     /// terminal: a password-file, a password-command or keyring = true. On Linux the Secret
     /// Service keyring is only open while you are logged in with it unlocked; for backups at any
     /// time, use a password file. Files keepsake did not write are never replaced, and nothing
-    /// starts unless --enable is given.
+    /// starts unless --enable is given. With stale-after in the profile's `notify` section, a
+    /// third job runs `last-backup` every hour.
     Schedule(schedule::ScheduleArgs),
+    /// Show when the profile last made a good backup on this machine, and warn if it is too long
+    /// ago.
+    ///
+    /// Every backup of the profile's paths that finishes (even skipping unreadable files) is
+    /// recorded in the cache folder, without opening the repository. With `stale-after = "3d"` in
+    /// the profile's `notify` section, this runs the notify command once a day while no good
+    /// backup is newer than that, and exits with 1. `keepsake schedule` runs it every hour when
+    /// stale-after is set.
+    ///
+    /// The notify section also makes backup, forget, prune and check with the profile run the
+    /// command when they fail. The command runs without a shell and gets what happened in
+    /// KEEPSAKE_EVENT (failure, partial or stale), KEEPSAKE_PROFILE, KEEPSAKE_COMMAND,
+    /// KEEPSAKE_MESSAGE, KEEPSAKE_LAST_BACKUP (UTC, empty if none) and KEEPSAKE_HOST.
+    LastBackup,
     /// Fix the repository after damage that `check` reports.
     Repair {
         #[command(subcommand)]
@@ -727,14 +747,181 @@ const EXIT_PARTIAL: u8 = 3;
 
 fn main() -> ExitCode {
     let mut cli = Cli::parse();
-    let outcome = apply_profile(&mut cli).and_then(|()| run(cli));
-    match outcome {
-        Ok(code) => code,
-        Err(message) => {
-            eprintln!("keepsake: {message}");
-            ExitCode::FAILURE
+    if let Err(message) = apply_profile(&mut cli) {
+        eprintln!("keepsake: {message}");
+        return ExitCode::FAILURE;
+    }
+    let watched = watched_command(&cli.command);
+    let watch = cli.watch.clone();
+    let root = state_root(&cli);
+    let outcome = run(cli);
+    if let Err(message) = &outcome {
+        eprintln!("keepsake: {message}");
+    }
+    if let (Some(command), Some(watch)) = (watched, watch) {
+        after_watched(command, &watch, root.as_deref(), &outcome);
+    }
+    outcome.unwrap_or(ExitCode::FAILURE)
+}
+
+/// Las órdenes que avisan al fallar: las que lanza un servicio programado.
+fn watched_command(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Backup { .. } => Some("backup"),
+        Command::Forget { .. } => Some("forget"),
+        Command::Prune { .. } => Some("prune"),
+        Command::Check { .. } => Some("check"),
+        _ => None,
+    }
+}
+
+/// Dónde se apunta la última copia buena de cada perfil: en la carpeta de la caché, también con
+/// `--no-cache` (eso deja fuera la caché del repositorio, no este apunte).
+fn state_root(cli: &Cli) -> Option<PathBuf> {
+    cli.cache_dir.clone().or_else(default_cache_root)
+}
+
+/// Apunta la copia buena y lanza el aviso si la orden falló. Nada de esto cambia la salida: la
+/// copia ya terminó como terminó, y un aviso que falla solo se cuenta.
+fn after_watched(
+    command: &str,
+    watch: &notify::ProfileWatch,
+    root: Option<&std::path::Path>,
+    outcome: &Result<ExitCode, String>,
+) {
+    let (event, message) = match outcome {
+        Ok(code) if *code == ExitCode::SUCCESS => (None, String::new()),
+        Ok(code) if *code == ExitCode::from(EXIT_PARTIAL) => (
+            Some(notify::Event::Partial),
+            "the backup finished but skipped some files; see its warnings".to_owned(),
+        ),
+        Ok(_) => (
+            Some(notify::Event::Failure),
+            format!("keepsake {command} found problems; see its output"),
+        ),
+        Err(message) => (Some(notify::Event::Failure), message.clone()),
+    };
+    let path = root.map(|root| notify::state_path(root, &watch.profile));
+    let finished = event.is_none() || event == Some(notify::Event::Partial);
+    if command == "backup" && finished && watch.backup_of_profile_paths {
+        let recorded = match (&path, now()) {
+            (Some(path), Ok(now)) => notify::record_backup(path, now.sec),
+            (None, _) => Err("no HOME or --cache-dir to keep it in".to_owned()),
+            (_, Err(error)) => Err(error),
+        };
+        if let Err(error) = recorded {
+            eprintln!("note: cannot record the time of this backup for last-backup: {error}");
         }
     }
+    let (Some(event), Some(settings)) = (event, &watch.settings) else {
+        return;
+    };
+    let last_backup = path
+        .as_deref()
+        .and_then(|path| notify::load(path).ok().flatten())
+        .and_then(|state| state.last_backup);
+    let notice = notify::Notice {
+        event,
+        profile: &watch.profile,
+        command,
+        message: &message,
+        last_backup,
+        host: &this_host(),
+    };
+    if let Err(error) = notify::send(&settings.command, &notice) {
+        eprintln!("warning: {error}");
+    }
+}
+
+/// `keepsake --profile NOMBRE last-backup`: true si va atrasado.
+fn last_backup(cli: &Cli, out: &mut impl Write) -> Result<bool, String> {
+    let print_error = |error: std::io::Error| format!("cannot write the output: {error}");
+    let watch = cli.watch.as_ref().ok_or_else(|| {
+        "last-backup needs --profile: backups are recorded per profile".to_owned()
+    })?;
+    let name = &watch.profile;
+    let root = state_root(cli).ok_or_else(|| {
+        "no HOME to find the cache folder in: give it with --cache-dir".to_owned()
+    })?;
+    let path = notify::state_path(&root, name);
+    let now = now()?.sec;
+    let mut state = notify::load(&path)?.unwrap_or_default();
+    if state.reference().is_none() {
+        // A partir de ahora se cuenta el plazo: sin copias apuntadas, avisar ya sería avisar de
+        // algo que nunca se ha visto.
+        state.watching_since = Some(now);
+        notify::save(&path, &state)?;
+    }
+    let stale_after = watch
+        .settings
+        .as_ref()
+        .and_then(|settings| settings.stale_after);
+    let verdict = notify::judge(&state, stale_after, now);
+    let zone = jiff::tz::TimeZone::system();
+    let when = |seconds: i64| {
+        local_time(
+            Timestamp {
+                sec: seconds,
+                nsec: 0,
+            },
+            &zone,
+        )
+    };
+    let age = notify::age(verdict.age.unwrap_or(0));
+    match (state.last_backup, state.watching_since) {
+        (Some(last), _) => writeln!(
+            out,
+            "last good backup of profile {name}: {} ({age} ago)",
+            when(last)
+        ),
+        (None, Some(since)) => writeln!(
+            out,
+            "no good backup of profile {name} recorded on this machine since {} ({age} ago)",
+            when(since)
+        ),
+        (None, None) => Ok(()),
+    }
+    .map_err(print_error)?;
+    let Some(limit) = stale_after else {
+        writeln!(
+            out,
+            "no stale-after in [profiles.{name}.notify], so nothing to compare it with"
+        )
+        .map_err(print_error)?;
+        return Ok(false);
+    };
+    let limit_text = notify::age(i64::try_from(limit.as_secs()).unwrap_or(i64::MAX));
+    if !verdict.overdue {
+        writeln!(out, "within the limit of {limit_text}").map_err(print_error)?;
+        return Ok(false);
+    }
+    writeln!(out, "overdue: the limit is {limit_text}").map_err(print_error)?;
+    if verdict.notify {
+        let message = match state.last_backup {
+            Some(_) => format!("no good backup of profile {name} for {age} (limit {limit_text})"),
+            None => {
+                format!("no good backup of profile {name} recorded in {age} (limit {limit_text})")
+            }
+        };
+        let settings = watch
+            .settings
+            .as_ref()
+            .ok_or_else(|| "the notify section was not loaded".to_owned())?;
+        let notice = notify::Notice {
+            event: notify::Event::Stale,
+            profile: name,
+            command: "last-backup",
+            message: &message,
+            last_backup: state.last_backup,
+            host: &this_host(),
+        };
+        // Solo se apunta el aviso si salió: si no, se vuelve a intentar en la siguiente pasada.
+        notify::send(&settings.command, &notice)?;
+        state.last_stale_notice = Some(now);
+        notify::save(&path, &state)?;
+        writeln!(out, "notified").map_err(print_error)?;
+    }
+    Ok(true)
 }
 
 fn home() -> Option<PathBuf> {
@@ -766,7 +953,7 @@ fn apply_profile(cli: &mut Cli) -> Result<(), String> {
     // `schedule` escribe en el servicio el fichero que se usó de verdad.
     cli.config = Some(path);
     let profile = config.take_profile(&name)?;
-    config.apply(profile, cli, home.as_deref())
+    config.apply(&name, profile, cli, home.as_deref())
 }
 
 fn now() -> Result<Timestamp, String> {
@@ -1432,6 +1619,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             home().as_deref(),
             &mut out,
         )?,
+        Command::LastBackup => {
+            if last_backup(&cli, &mut out)? {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         Command::Unlock { all } => {
             let repo = open(&cli)?;
             let removed = repo

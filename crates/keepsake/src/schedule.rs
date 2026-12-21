@@ -70,6 +70,8 @@ pub struct ProfileSchedule {
     pub has_paths: bool,
     pub has_policy: bool,
     pub passphrase: PassphraseSource,
+    /// El perfil tiene `stale-after`: se programa también `last-backup` cada hora.
+    pub watch: bool,
 }
 
 /// De dónde sacará la frase el servicio.
@@ -353,13 +355,24 @@ fn number(text: &str, range: std::ops::RangeInclusive<u8>) -> Option<u8> {
 enum Job {
     Backup,
     Maintenance,
+    /// `last-backup`, que avisa si pasa demasiado sin copia buena.
+    Watch,
 }
+
+/// Cada hora: no abre el repositorio, así que no cuesta nada, y un aviso pendiente sale pronto
+/// tras encender o despertar el equipo. El aviso en sí se repite como mucho una vez al día.
+static WATCH_TIMES: [Calendar; 1] = [Calendar {
+    period: Period::Hourly,
+    hour: 0,
+    minute: 15,
+}];
 
 impl Job {
     fn name(self) -> &'static str {
         match self {
             Self::Backup => "backup",
             Self::Maintenance => "maintenance",
+            Self::Watch => "watch",
         }
     }
 
@@ -370,6 +383,7 @@ impl Job {
                 format!("keepsake forget, prune and check of profile {profile}")
             }
             Self::Maintenance => format!("keepsake prune and check of profile {profile}"),
+            Self::Watch => format!("keepsake check for a recent backup of profile {profile}"),
         }
     }
 
@@ -386,6 +400,7 @@ impl Job {
                 steps.push(&["check"]);
                 steps
             }
+            Self::Watch => vec![&["last-backup"]],
         }
     }
 }
@@ -515,6 +530,9 @@ fn jobs(schedule: &ProfileSchedule) -> Vec<(Job, &[Calendar])> {
     if !schedule.maintenance.is_empty() {
         jobs.push((Job::Maintenance, schedule.maintenance.as_slice()));
     }
+    if schedule.watch {
+        jobs.push((Job::Watch, WATCH_TIMES.as_slice()));
+    }
     jobs
 }
 
@@ -629,6 +647,11 @@ pub fn launchd_agents(
             plist.push_str("\t\t</dict>\n");
         }
         plist.push_str("\t</array>\n");
+        if job == Job::Watch {
+            // launchd no recupera lo que tocó con el equipo apagado: al entrar en la sesión se
+            // mira una vez, que es cuando más falta hace.
+            plist.push_str("\t<key>RunAtLoad</key>\n\t<true/>\n");
+        }
         plist.push_str(&format!(
             "\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>PATH</key>\n\
              \t\t<string>{LAUNCHD_PATH}</string>\n\t</dict>\n"
@@ -819,21 +842,38 @@ pub fn run(
         };
         writeln!(out, "{verb} {}", dir.join(&file.name).display()).map_err(print_error)?;
     }
-    if schedule.maintenance.is_empty() {
-        let stale = match system {
-            System::Systemd => systemd_name(&invocation, Job::Maintenance, "timer"),
-            System::Launchd => format!("{}.plist", launchd_label(&invocation, Job::Maintenance)),
+    let unscheduled = [
+        (
+            Job::Maintenance,
+            schedule.maintenance.is_empty(),
+            "maintenance",
+        ),
+        (Job::Watch, !schedule.watch, "stale-after"),
+    ];
+    for (job, _, what) in unscheduled.iter().filter(|(_, gone, _)| *gone) {
+        let left = match system {
+            System::Systemd => systemd_name(&invocation, *job, "timer"),
+            System::Launchd => format!("{}.plist", launchd_label(&invocation, *job)),
         };
-        if dir.join(&stale).exists() {
+        if dir.join(&left).exists() {
             eprintln!(
-                "note: {} is left from an earlier schedule with maintenance: stop it and delete \
-                 it if you no longer want it",
-                dir.join(stale).display()
+                "note: {} is left from an earlier schedule with {what}: stop it and delete it \
+                 if you no longer want it",
+                dir.join(left).display()
             );
         }
     }
     for (job, calendars) in jobs(schedule) {
         let times: Vec<String> = calendars.iter().map(ToString::to_string).collect();
+        if job == Job::Watch {
+            writeln!(
+                out,
+                "watch: {}, notifying when no backup is good for longer than stale-after",
+                times.join(", ")
+            )
+            .map_err(print_error)?;
+            continue;
+        }
         writeln!(out, "{}: {}", job.name(), times.join(", ")).map_err(print_error)?;
     }
 
@@ -946,6 +986,7 @@ mod tests {
             has_paths: true,
             has_policy,
             passphrase: PassphraseSource::FileOrCommand,
+            watch: false,
         }
     }
 
@@ -1099,6 +1140,39 @@ mod tests {
                 .contents
                 .contains("OnCalendar=Sun *-*-* 04:00:00\n")
         );
+    }
+
+    #[test]
+    fn stale_after_adds_an_hourly_watch_that_does_not_need_the_repository() {
+        let mut with_watch = schedule(&["daily 02:30"], &[], false);
+        with_watch.watch = true;
+        let files = systemd_units(&invocation(), &with_watch).unwrap();
+        let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "keepsake-home-backup.service",
+                "keepsake-home-backup.timer",
+                "keepsake-home-watch.service",
+                "keepsake-home-watch.timer"
+            ]
+        );
+        assert!(
+            files[2]
+                .contents
+                .ends_with("--profile home last-backup\nNice=10\nIOSchedulingClass=idle\n")
+        );
+        assert!(files[3].contents.contains("OnCalendar=*-*-* *:15:00\n"));
+
+        let agents = launchd_agents(&invocation(), &with_watch, Path::new("/Users/alice")).unwrap();
+        assert_eq!(agents[1].name, "keepsake.home.watch.plist");
+        assert!(
+            agents[1]
+                .contents
+                .contains("<key>RunAtLoad</key>\n\t<true/>")
+        );
+        assert!(agents[1].contents.contains("<string>last-backup</string>"));
+        assert!(!agents[0].contents.contains("RunAtLoad"));
     }
 
     #[test]

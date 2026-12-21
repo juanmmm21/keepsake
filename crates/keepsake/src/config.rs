@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
 use toml::Spanned;
 
+use crate::notify::{ProfileWatch, Settings};
 use crate::passphrase::CommandLine;
 use crate::schedule::{PassphraseSource, ProfileSchedule, ScheduleSection};
 use crate::{Cli, Command};
@@ -40,7 +41,7 @@ type ConfigPath = Spanned<String>;
 pub struct Profile {
     repository: Option<ConfigPath>,
     password_file: Option<ConfigPath>,
-    password_command: Option<PasswordCommand>,
+    password_command: Option<CommandField>,
     #[serde(default)]
     keyring: bool,
     s3_credentials_file: Option<ConfigPath>,
@@ -65,6 +66,7 @@ pub struct Profile {
     check: CheckSection,
     #[serde(default)]
     schedule: ScheduleSection,
+    notify: Option<NotifySection>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -119,6 +121,26 @@ struct CheckSection {
     read_data: Option<ReadData>,
 }
 
+/// Sin `command` no hay sección: un plazo sin nadie a quien avisar no serviría de nada.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct NotifySection {
+    command: CommandField,
+    stale_after: Option<StaleAfter>,
+}
+
+#[derive(Debug)]
+struct StaleAfter(Duration);
+
+impl<'de> Deserialize<'de> for StaleAfter {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        crate::notify::parse_stale_after(&text)
+            .map(Self)
+            .map_err(de::Error::custom)
+    }
+}
+
 /// Los valores con su propio formato se comprueban al leer el fichero, con las mismas reglas que
 /// en la línea de órdenes: así el error sale con la línea del TOML.
 #[derive(Debug)]
@@ -134,11 +156,12 @@ impl<'de> Deserialize<'de> for GroupByField {
 }
 
 /// `password-command = "pass show keepsake"` (palabras separadas por espacios, como en la línea
-/// de órdenes) o `["pass", "show", "my keepsake"]`, para argumentos con espacios dentro.
+/// de órdenes) o `["pass", "show", "my keepsake"]`, para argumentos con espacios dentro. Igual
+/// para la orden de aviso.
 #[derive(Debug)]
-struct PasswordCommand(CommandLine);
+struct CommandField(CommandLine);
 
-impl<'de> Deserialize<'de> for PasswordCommand {
+impl<'de> Deserialize<'de> for CommandField {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(untagged)]
@@ -316,6 +339,7 @@ impl Config {
     /// Rellena en `cli` lo que no se dio a mano con lo que dice el perfil.
     pub fn apply(
         &self,
+        name: &str,
         profile: Profile,
         cli: &mut Cli,
         home: Option<&Path>,
@@ -342,8 +366,20 @@ impl Config {
             } else {
                 PassphraseSource::Terminal
             },
+            watch: profile
+                .notify
+                .as_ref()
+                .is_some_and(|notify| notify.stale_after.is_some()),
             backup: Vec::new(),
             maintenance: Vec::new(),
+        };
+        let mut watch = ProfileWatch {
+            profile: name.to_owned(),
+            settings: profile.notify.map(|notify| Settings {
+                command: notify.command.0,
+                stale_after: notify.stale_after.map(|limit| limit.0),
+            }),
+            backup_of_profile_paths: false,
         };
         let optional_path = |value: &Option<ConfigPath>| {
             value
@@ -394,6 +430,7 @@ impl Config {
                 let section = profile.backup;
                 if paths.is_empty() {
                     *paths = self.paths(&section.paths, home)?;
+                    watch.backup_of_profile_paths = !paths.is_empty();
                 }
                 if tags.is_empty() {
                     *tags = section.tags;
@@ -461,8 +498,10 @@ impl Config {
             | Command::Key { .. }
             | Command::Repair { .. }
             | Command::Unlock { .. }
-            | Command::Keyring { .. } => {}
+            | Command::Keyring { .. }
+            | Command::LastBackup => {}
         }
+        cli.watch = Some(watch);
         Ok(())
     }
 }
@@ -535,7 +574,7 @@ s3-region = "eu-west-1"
         let mut config = config(text)?;
         let profile = config.take_profile(profile)?;
         let mut cli = Cli::try_parse_from(args).map_err(|error| error.to_string())?;
-        config.apply(profile, &mut cli, Some(Path::new(HOME)))?;
+        config.apply("test", profile, &mut cli, Some(Path::new(HOME)))?;
         Ok(cli)
     }
 
@@ -812,7 +851,7 @@ password-file = "/home/alice/p"
         let mut config = config("[profiles.a]\npassword-file = \"~/p\"\n").unwrap();
         let profile = config.take_profile("a").unwrap();
         let mut cli = Cli::try_parse_from(["keepsake", "snapshots"]).unwrap();
-        let error = config.apply(profile, &mut cli, None).unwrap_err();
+        let error = config.apply("test", profile, &mut cli, None).unwrap_err();
         assert!(error.contains("HOME is not set"), "{error}");
     }
 
@@ -855,6 +894,48 @@ password-file = "/home/alice/p"
         let zero = schedule_of("[profiles.home.forget]\nkeep-daily = 0\n");
         assert!(!zero.has_policy);
         assert_eq!(zero.passphrase, PassphraseSource::Terminal);
+    }
+
+    #[test]
+    fn the_notify_section_reaches_the_watch_and_the_schedule() {
+        let text = format!(
+            "{EXAMPLE}\n[profiles.home.notify]\ncommand = [\"notify-send\", \"keepsake failed\"]\n\
+             stale-after = \"3d\"\n"
+        );
+        let cli = applied(&text, "home", &["keepsake", "backup"]).unwrap();
+        let watch = cli.watch.unwrap();
+        assert_eq!(watch.profile, "test");
+        assert!(watch.backup_of_profile_paths);
+        let settings = watch.settings.unwrap();
+        assert_eq!(
+            settings.command,
+            CommandLine(vec!["notify-send".into(), "keepsake failed".into()])
+        );
+        assert_eq!(settings.stale_after, Some(Duration::from_secs(3 * 86_400)));
+        assert!(schedule_of(&text).watch);
+
+        // Una copia de otras rutas dadas a mano no es la copia del perfil.
+        let cli = applied(&text, "home", &["keepsake", "backup", "/tmp/elsewhere"]).unwrap();
+        assert!(!cli.watch.unwrap().backup_of_profile_paths);
+        // Sin plazo, solo avisos al fallar y nada que vigilar cada hora.
+        let plain = "[profiles.home.notify]\ncommand = \"logger keepsake\"\n";
+        assert!(!schedule_of(plain).watch);
+        let cli = applied(plain, "home", &["keepsake", "--repo", "/srv/r", "check"]).unwrap();
+        assert_eq!(cli.watch.unwrap().settings.unwrap().stale_after, None);
+        // Sin sección, el perfil se sigue vigilando (se apuntan sus copias) pero sin orden.
+        let cli = applied(EXAMPLE, "home", &["keepsake", "snapshots"]).unwrap();
+        assert!(cli.watch.unwrap().settings.is_none());
+    }
+
+    #[test]
+    fn a_wrong_notify_section_names_the_line() {
+        let error = error_of("[profiles.a.notify]\nstale-after = \"3d\"\n");
+        assert!(error.contains("command"), "{error}");
+        let error = error_of("[profiles.a.notify]\ncommand = \"true\"\nstale-after = \"soon\"\n");
+        assert!(error.contains("line 3"), "{error}");
+        assert!(error.contains("3d, 36h or 90m"), "{error}");
+        let error = error_of("[profiles.a.notify]\ncommand = []\n");
+        assert!(error.contains("empty"), "{error}");
     }
 
     #[test]
