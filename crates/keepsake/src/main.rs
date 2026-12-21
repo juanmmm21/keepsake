@@ -1,3 +1,4 @@
+mod config;
 mod format;
 mod key;
 mod live;
@@ -25,6 +26,17 @@ use ks_repo::{
 #[derive(Debug, Parser)]
 #[command(name = "keepsake", version, about)]
 struct Cli {
+    /// Take the settings not given on the command line from this profile of the configuration
+    /// file. Command-line options and environment variables take precedence over the profile;
+    /// exclusions from both apply.
+    #[arg(short = 'p', long, env = "KEEPSAKE_PROFILE", global = true)]
+    profile: Option<String>,
+
+    /// Configuration file with the profiles. Defaults to $XDG_CONFIG_HOME/keepsake/config.toml
+    /// or ~/.config/keepsake/config.toml.
+    #[arg(long, env = "KEEPSAKE_CONFIG", global = true)]
+    config: Option<PathBuf>,
+
     /// Repository location: a local folder; an SFTP server as
     /// sftp://user@backup.example.com[:port]/path or sftp:user@backup.example.com:path; or an
     /// S3-compatible bucket as s3:https://backup.example.com/example-bucket[/prefix]. S3
@@ -54,8 +66,9 @@ struct Cli {
 
     /// How many times to retry an SFTP or S3 operation that failed for a passing reason (network
     /// down, timeout, server busy), waiting 1, 2, 4... seconds in between. 0 disables retries.
-    #[arg(long, env = "KEEPSAKE_RETRIES", default_value_t = 5, global = true)]
-    retries: u32,
+    /// Defaults to 5.
+    #[arg(long, env = "KEEPSAKE_RETRIES", global = true)]
+    retries: Option<u32>,
 
     /// Upload limit in KiB/s, shared by every thread. 0 or unset means no limit.
     #[arg(
@@ -101,8 +114,7 @@ enum Command {
     Init,
     /// Back up files and folders into a new snapshot.
     Backup {
-        /// Files or folders to back up.
-        #[arg(required = true)]
+        /// Files or folders to back up (or the profile's `paths`).
         paths: Vec<PathBuf>,
         /// Tag for the snapshot (can be repeated).
         #[arg(long = "tag")]
@@ -156,9 +168,9 @@ enum Command {
         #[arg(long = "tag", value_name = "TAG")]
         tags: Vec<String>,
         /// What snapshots must share to be counted together: a comma-separated list of host,
-        /// paths and tags, or `none` to count them all as one group.
-        #[arg(long, value_name = "FIELDS", default_value = "host,paths", value_parser = parse_group_by)]
-        group_by: GroupBy,
+        /// paths and tags, or `none` to count them all as one group. Defaults to host,paths.
+        #[arg(long, value_name = "FIELDS", value_parser = parse_group_by)]
+        group_by: Option<GroupBy>,
         /// Remove the snapshots. Without it, nothing is removed.
         #[arg(long)]
         apply: bool,
@@ -177,17 +189,17 @@ enum Command {
         dry_run: bool,
         /// How long marked data waits before a later prune deletes it, such as 24h, 90m or 48h.
         /// A backup that was already running when the data was marked has this long to finish.
-        #[arg(long, value_name = "DURATION", default_value = "24h", value_parser = parse_margin)]
-        margin: std::time::Duration,
+        /// Defaults to 24h.
+        #[arg(long, value_name = "DURATION", value_parser = parse_margin)]
+        margin: Option<std::time::Duration>,
         /// Repack packs with more than this percentage of unused space (0 to 100). Lower frees
-        /// more space and downloads and uploads more data.
+        /// more space and downloads and uploads more data. Defaults to 25.
         #[arg(
             long,
             value_name = "PERCENT",
-            default_value_t = 25,
             value_parser = clap::value_parser!(u8).range(0..=100)
         )]
-        max_unused: u8,
+        max_unused: Option<u8>,
     },
     /// Check that every snapshot can be restored: indexes, snapshots and trees open, every
     /// pack they name is there with the right size, and every blob in use is indexed. Packs are
@@ -302,38 +314,53 @@ impl ExcludeArgs {
 #[derive(Debug, clap::Args)]
 struct PolicyArgs {
     /// Keep the N newest snapshots.
-    #[arg(long, value_name = "N", default_value_t = 0)]
-    keep_last: u32,
+    #[arg(long, value_name = "N")]
+    keep_last: Option<u32>,
     /// Keep the newest snapshot of each of the last N hours that have one.
-    #[arg(long, value_name = "N", default_value_t = 0)]
-    keep_hourly: u32,
+    #[arg(long, value_name = "N")]
+    keep_hourly: Option<u32>,
     /// Keep the newest snapshot of each of the last N days that have one.
-    #[arg(long, value_name = "N", default_value_t = 0)]
-    keep_daily: u32,
+    #[arg(long, value_name = "N")]
+    keep_daily: Option<u32>,
     /// Keep the newest snapshot of each of the last N weeks (ISO, Monday to Sunday) that have
     /// one.
-    #[arg(long, value_name = "N", default_value_t = 0)]
-    keep_weekly: u32,
+    #[arg(long, value_name = "N")]
+    keep_weekly: Option<u32>,
     /// Keep the newest snapshot of each of the last N months that have one.
-    #[arg(long, value_name = "N", default_value_t = 0)]
-    keep_monthly: u32,
+    #[arg(long, value_name = "N")]
+    keep_monthly: Option<u32>,
     /// Keep the newest snapshot of each of the last N years that have one.
-    #[arg(long, value_name = "N", default_value_t = 0)]
-    keep_yearly: u32,
+    #[arg(long, value_name = "N")]
+    keep_yearly: Option<u32>,
     /// Keep every snapshot with this tag (can be repeated).
     #[arg(long, value_name = "TAG")]
     keep_tag: Vec<String>,
 }
 
 impl PolicyArgs {
+    /// Sin ninguna regla dada: entonces vale la del perfil.
+    fn is_unset(&self) -> bool {
+        [
+            self.keep_last,
+            self.keep_hourly,
+            self.keep_daily,
+            self.keep_weekly,
+            self.keep_monthly,
+            self.keep_yearly,
+        ]
+        .iter()
+        .all(Option::is_none)
+            && self.keep_tag.is_empty()
+    }
+
     fn policy(&self) -> RetentionPolicy {
         RetentionPolicy {
-            last: self.keep_last,
-            hourly: self.keep_hourly,
-            daily: self.keep_daily,
-            weekly: self.keep_weekly,
-            monthly: self.keep_monthly,
-            yearly: self.keep_yearly,
+            last: self.keep_last.unwrap_or(0),
+            hourly: self.keep_hourly.unwrap_or(0),
+            daily: self.keep_daily.unwrap_or(0),
+            weekly: self.keep_weekly.unwrap_or(0),
+            monthly: self.keep_monthly.unwrap_or(0),
+            yearly: self.keep_yearly.unwrap_or(0),
             tags: self.keep_tag.clone(),
         }
     }
@@ -642,18 +669,53 @@ fn prune_text(report: &PruneReport, zone: &jiff::tz::TimeZone) -> Vec<String> {
     lines
 }
 
+const DEFAULT_RETRIES: u32 = 5;
+const DEFAULT_MARGIN: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+const DEFAULT_MAX_UNUSED: u8 = 25;
+
 /// Salida cuando la copia terminó pero se saltó algo (mismo criterio que restic).
 const EXIT_PARTIAL: u8 = 3;
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli) {
+    let mut cli = Cli::parse();
+    let outcome = apply_profile(&mut cli).and_then(|()| run(cli));
+    match outcome {
         Ok(code) => code,
         Err(message) => {
             eprintln!("keepsake: {message}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Solo se lee el fichero si se pide un perfil: sin él, keepsake funciona igual que siempre y
+/// un fichero roto no estorba a quien no lo usa.
+fn apply_profile(cli: &mut Cli) -> Result<(), String> {
+    let Some(name) = cli.profile.clone() else {
+        return match &cli.config {
+            Some(path) => Err(format!(
+                "--config {} needs --profile to say which of its profiles to use",
+                path.display()
+            )),
+            None => Ok(()),
+        };
+    };
+    let home = home();
+    let path = match &cli.config {
+        Some(path) => path.clone(),
+        None => config::default_path(home.as_deref()).ok_or_else(|| {
+            "no HOME to find the configuration file in: give it with --config".to_owned()
+        })?,
+    };
+    let mut config = config::Config::load(&path)?;
+    let profile = config.take_profile(&name)?;
+    config.apply(profile, cli, home.as_deref())
 }
 
 fn now() -> Result<Timestamp, String> {
@@ -677,7 +739,7 @@ fn passphrase(cli: &Cli, confirm: bool) -> Result<Passphrase, String> {
 fn retry_policy(cli: &Cli) -> RetryPolicy {
     let progress_line = std::io::stderr().is_terminal();
     RetryPolicy {
-        retries: cli.retries,
+        retries: cli.retries.unwrap_or(DEFAULT_RETRIES),
         notify: Some(Arc::new(move |event: &RetryEvent<'_>| {
             // Borra antes la línea de progreso, que se vuelve a pintar debajo.
             let clear = if progress_line { live::CLEAR_LINE } else { "" };
@@ -738,11 +800,6 @@ fn backend(cli: &Cli) -> Result<Box<dyn Backend>, String> {
 }
 
 fn default_cache_root() -> Option<PathBuf> {
-    let home = || {
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(PathBuf::from)
-    };
     let base = if cfg!(target_os = "macos") {
         home()?.join("Library/Caches")
     } else {
@@ -927,6 +984,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         } => {
             // Las reglas se comprueban antes de pedir la frase: un patrón mal escrito no debería
             // costar teclearla para nada.
+            if paths.is_empty() {
+                return Err(
+                    "nothing to back up: give the paths, or a --profile with backup paths"
+                        .to_owned(),
+                );
+            }
             let exclusions = exclude.exclusions()?;
             let mut repo = open(&cli)?;
             let held = lock(&repo, LockKind::Shared)?;
@@ -1080,8 +1143,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 })
                 .collect();
             let zone = jiff::tz::TimeZone::system();
-            let plan = ks_repo::retention::plan(chosen, &policy, *group_by, &zone)
-                .map_err(|error| error.to_string())?;
+            let plan =
+                ks_repo::retention::plan(chosen, &policy, group_by.unwrap_or_default(), &zone)
+                    .map_err(|error| error.to_string())?;
             for line in forget_text(&plan, &zone) {
                 writeln!(out, "{line}").map_err(print_error)?;
             }
@@ -1136,8 +1200,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             };
             let options = PruneOptions {
                 now: now()?,
-                margin: *margin,
-                max_unused: f64::from(*max_unused) / 100.0,
+                margin: margin.unwrap_or(DEFAULT_MARGIN),
+                max_unused: f64::from(max_unused.unwrap_or(DEFAULT_MAX_UNUSED)) / 100.0,
                 hostname: this_host(),
             };
             let result = repo.prune(held.as_ref(), &options);

@@ -1,0 +1,686 @@
+//! Fichero de configuración en TOML con perfiles con nombre. Un perfil guarda lo mismo que se
+//! puede dar en la línea de órdenes (dónde está el repositorio, qué copiar, qué dejar fuera,
+//! cuánto guardar) para no repetirlo en cada llamada ni en el servicio que la programa.
+//!
+//! Lo que se da en la línea de órdenes o en una variable de entorno manda sobre el perfil, y el
+//! perfil sobre los valores por defecto. Las listas que filtran (rutas, etiquetas, equipos) se
+//! sustituyen; las exclusiones se suman, con las de la línea de órdenes después, para que un `!`
+//! dado a mano pueda recuperar algo que el perfil deja fuera.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ks_repo::GroupBy;
+use serde::Deserialize;
+use serde::de::{self, Deserializer, Visitor};
+use toml::Spanned;
+
+use crate::{Cli, Command};
+
+/// El fichero entero: solo perfiles, para que una clave mal escrita fuera de ellos no pase
+/// desapercibida.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigFile {
+    #[serde(default)]
+    profiles: BTreeMap<String, Profile>,
+}
+
+/// Rutas con su posición en el fichero: se expanden después (`~/`), cuando se sabe qué es
+/// HOME, y si están mal el error dice la línea.
+type ConfigPath = Spanned<String>;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Profile {
+    repository: Option<ConfigPath>,
+    password_file: Option<ConfigPath>,
+    cache_dir: Option<ConfigPath>,
+    #[serde(default)]
+    no_cache: bool,
+    retries: Option<u32>,
+    limit_upload: Option<u64>,
+    limit_download: Option<u64>,
+    s3_region: Option<String>,
+    #[serde(default)]
+    s3_virtual_host: bool,
+    sftp_key: Option<ConfigPath>,
+    sftp_known_hosts: Option<ConfigPath>,
+    #[serde(default)]
+    backup: BackupSection,
+    #[serde(default)]
+    forget: ForgetSection,
+    #[serde(default)]
+    prune: PruneSection,
+    #[serde(default)]
+    check: CheckSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct BackupSection {
+    #[serde(default)]
+    paths: Vec<ConfigPath>,
+    #[serde(default)]
+    tags: Vec<String>,
+    host: Option<String>,
+    threads: Option<NonZeroUsize>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    exclude_file: Vec<ConfigPath>,
+    #[serde(default)]
+    exclude_caches: bool,
+    #[serde(default)]
+    exclude_if_present: Vec<String>,
+    #[serde(default)]
+    one_file_system: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct ForgetSection {
+    keep_last: Option<u32>,
+    keep_hourly: Option<u32>,
+    keep_daily: Option<u32>,
+    keep_weekly: Option<u32>,
+    keep_monthly: Option<u32>,
+    keep_yearly: Option<u32>,
+    #[serde(default)]
+    keep_tag: Vec<String>,
+    #[serde(default)]
+    host: Vec<String>,
+    #[serde(default)]
+    tag: Vec<String>,
+    group_by: Option<GroupByField>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct PruneSection {
+    margin: Option<Margin>,
+    max_unused: Option<MaxUnused>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct CheckSection {
+    read_data: Option<ReadData>,
+}
+
+/// Los valores con su propio formato se comprueban al leer el fichero, con las mismas reglas que
+/// en la línea de órdenes: así el error sale con la línea del TOML.
+#[derive(Debug)]
+struct GroupByField(GroupBy);
+
+impl<'de> Deserialize<'de> for GroupByField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        crate::parse_group_by(&text)
+            .map(Self)
+            .map_err(de::Error::custom)
+    }
+}
+
+#[derive(Debug)]
+struct Margin(Duration);
+
+impl<'de> Deserialize<'de> for Margin {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        crate::parse_margin(&text)
+            .map(Self)
+            .map_err(de::Error::custom)
+    }
+}
+
+#[derive(Debug)]
+struct MaxUnused(u8);
+
+impl<'de> Deserialize<'de> for MaxUnused {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = u8::deserialize(deserializer)?;
+        if value > 100 {
+            return Err(de::Error::custom(format!(
+                "{value} is not a percentage from 0 to 100"
+            )));
+        }
+        Ok(Self(value))
+    }
+}
+
+/// `read-data = 10`, `2.5` o `"10%"`: el porcentaje de paquetes que baja `check`.
+#[derive(Debug)]
+struct ReadData(f64);
+
+impl<'de> Deserialize<'de> for ReadData {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PercentVisitor;
+
+        impl Visitor<'_> for PercentVisitor {
+            type Value = ReadData;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a percentage such as 10, 2.5 or \"10%\"")
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<ReadData, E> {
+                crate::parse_percent(text).map(ReadData).map_err(E::custom)
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<ReadData, E> {
+                self.visit_str(&value.to_string())
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<ReadData, E> {
+                self.visit_str(&value.to_string())
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<ReadData, E> {
+                self.visit_str(&value.to_string())
+            }
+        }
+
+        deserializer.deserialize_any(PercentVisitor)
+    }
+}
+
+/// Un fichero ya leído, con su texto para poder decir en qué línea está cada ruta.
+pub struct Config {
+    path: PathBuf,
+    text: String,
+    profiles: BTreeMap<String, Profile>,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        Self::parse(path, text)
+    }
+
+    fn parse(path: &Path, text: String) -> Result<Self, String> {
+        let file: ConfigFile = toml::from_str(&text)
+            .map_err(|error| format!("{}: {}", path.display(), error.to_string().trim_end()))?;
+        Ok(Self {
+            path: path.to_owned(),
+            text,
+            profiles: file.profiles,
+        })
+    }
+
+    /// Saca el perfil pedido; si no está, el error dice cuáles hay.
+    pub fn take_profile(&mut self, name: &str) -> Result<Profile, String> {
+        self.profiles.remove(name).ok_or_else(|| {
+            let known: Vec<&str> = self.profiles.keys().map(String::as_str).collect();
+            if known.is_empty() {
+                format!("{} has no profiles", self.path.display())
+            } else {
+                format!(
+                    "{} has no profile {name:?}; it has {}",
+                    self.path.display(),
+                    known.join(", ")
+                )
+            }
+        })
+    }
+
+    fn line(&self, offset: usize) -> usize {
+        self.text
+            .get(..offset)
+            .map_or(0, |before| before.matches('\n').count())
+            + 1
+    }
+
+    /// `~/` se expande con HOME; cualquier otra ruta relativa es un error: el fichero lo leen
+    /// servicios que arrancan en cualquier carpeta, y una ruta relativa cambiaría de sitio.
+    fn path(&self, value: &ConfigPath, home: Option<&Path>) -> Result<PathBuf, String> {
+        let text = value.get_ref();
+        let wrong = |why: String| {
+            format!(
+                "{}, line {}: {text:?} {why}",
+                self.path.display(),
+                self.line(value.span().start)
+            )
+        };
+        let path = if let Some(rest) = text.strip_prefix("~/") {
+            home.ok_or_else(|| wrong("starts with ~/ but HOME is not set".to_owned()))?
+                .join(rest)
+        } else if text == "~" {
+            home.ok_or_else(|| wrong("is ~ but HOME is not set".to_owned()))?
+                .to_owned()
+        } else {
+            PathBuf::from(text)
+        };
+        if !path.is_absolute() {
+            return Err(wrong(
+                "is relative: use an absolute path or one starting with ~/".to_owned(),
+            ));
+        }
+        Ok(path)
+    }
+
+    fn paths(&self, values: &[ConfigPath], home: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+        values.iter().map(|value| self.path(value, home)).collect()
+    }
+
+    /// Un almacén remoto va tal cual; una carpeta local, como cualquier otra ruta.
+    fn repository(&self, value: &ConfigPath, home: Option<&Path>) -> Result<OsString, String> {
+        let text = value.get_ref();
+        if text.starts_with(ks_repo::s3::URL_SCHEME) || text.starts_with(ks_repo::sftp::URL_SCHEME)
+        {
+            Ok(OsString::from(text))
+        } else {
+            Ok(self.path(value, home)?.into_os_string())
+        }
+    }
+
+    /// Rellena en `cli` lo que no se dio a mano con lo que dice el perfil.
+    pub fn apply(
+        &self,
+        profile: Profile,
+        cli: &mut Cli,
+        home: Option<&Path>,
+    ) -> Result<(), String> {
+        let optional_path = |value: &Option<ConfigPath>| {
+            value
+                .as_ref()
+                .map(|value| self.path(value, home))
+                .transpose()
+        };
+        if cli.repo.is_none() {
+            cli.repo = profile
+                .repository
+                .as_ref()
+                .map(|value| self.repository(value, home))
+                .transpose()?;
+        }
+        fill(
+            &mut cli.password_file,
+            optional_path(&profile.password_file)?,
+        );
+        fill(&mut cli.cache_dir, optional_path(&profile.cache_dir)?);
+        cli.no_cache |= profile.no_cache;
+        fill(&mut cli.retries, profile.retries);
+        fill(&mut cli.limit_upload, profile.limit_upload);
+        fill(&mut cli.limit_download, profile.limit_download);
+        fill(&mut cli.s3_region, profile.s3_region);
+        cli.s3_virtual_host |= profile.s3_virtual_host;
+        fill(&mut cli.sftp_key, optional_path(&profile.sftp_key)?);
+        fill(
+            &mut cli.sftp_known_hosts,
+            optional_path(&profile.sftp_known_hosts)?,
+        );
+
+        match &mut cli.command {
+            Command::Backup {
+                paths,
+                tags,
+                host,
+                threads,
+                exclude,
+                ..
+            } => {
+                let section = profile.backup;
+                if paths.is_empty() {
+                    *paths = self.paths(&section.paths, home)?;
+                }
+                if tags.is_empty() {
+                    *tags = section.tags;
+                }
+                fill(host, section.host);
+                fill(threads, section.threads);
+                exclude.patterns.splice(0..0, section.exclude);
+                exclude
+                    .files
+                    .splice(0..0, self.paths(&section.exclude_file, home)?);
+                exclude.markers.splice(
+                    0..0,
+                    section.exclude_if_present.into_iter().map(OsString::from),
+                );
+                exclude.exclude_caches |= section.exclude_caches;
+                exclude.one_file_system |= section.one_file_system;
+            }
+            Command::Forget {
+                policy,
+                hosts,
+                tags,
+                group_by,
+                ..
+            } => {
+                let section = profile.forget;
+                // La política va entera: mezclar reglas de los dos sitios daría una que no está
+                // escrita en ninguno.
+                if policy.is_unset() {
+                    policy.keep_last = section.keep_last;
+                    policy.keep_hourly = section.keep_hourly;
+                    policy.keep_daily = section.keep_daily;
+                    policy.keep_weekly = section.keep_weekly;
+                    policy.keep_monthly = section.keep_monthly;
+                    policy.keep_yearly = section.keep_yearly;
+                    policy.keep_tag = section.keep_tag;
+                }
+                if hosts.is_empty() {
+                    *hosts = section.host;
+                }
+                if tags.is_empty() {
+                    *tags = section.tag;
+                }
+                fill(group_by, section.group_by.map(|field| field.0));
+            }
+            Command::Prune {
+                margin, max_unused, ..
+            } => {
+                fill(margin, profile.prune.margin.map(|margin| margin.0));
+                fill(max_unused, profile.prune.max_unused.map(|max| max.0));
+            }
+            Command::Check { read_data, .. } => {
+                fill(read_data, profile.check.read_data.map(|percent| percent.0));
+            }
+            Command::Init
+            | Command::Snapshots
+            | Command::Ls { .. }
+            | Command::Restore { .. }
+            | Command::Key { .. }
+            | Command::Repair { .. }
+            | Command::Unlock { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+fn fill<T>(slot: &mut Option<T>, value: Option<T>) {
+    if slot.is_none() {
+        *slot = value;
+    }
+}
+
+/// `$XDG_CONFIG_HOME/keepsake/config.toml` o `~/.config/keepsake/config.toml`, también en macOS:
+/// es donde se busca en las herramientas de terminal, y así el mismo montaje vale en los dos.
+pub fn default_path(home: Option<&Path>) -> Option<PathBuf> {
+    let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => home?.join(".config"),
+    };
+    Some(base.join("keepsake").join("config.toml"))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    const EXAMPLE: &str = r#"
+# Copia diaria de la carpeta de casa.
+[profiles.home]
+repository = "sftp://alice@backup.example.com/srv/keepsake"
+password-file = "~/.config/keepsake/home.passphrase"
+sftp-known-hosts = "/home/alice/.ssh/known_hosts"
+retries = 8
+limit-upload = 2048
+
+[profiles.home.backup]
+paths = ["~/Documents", "/home/alice/Pictures"]
+tags = ["daily"]
+exclude = ["*.tmp", "/home/alice/Documents/scratch"]
+exclude-file = ["~/.config/keepsake/home.exclude"]
+exclude-caches = true
+exclude-if-present = [".nobackup"]
+one-file-system = true
+
+[profiles.home.forget]
+keep-daily = 7
+keep-weekly = 4
+keep-monthly = 12
+group-by = "host"
+
+[profiles.home.prune]
+margin = "48h"
+max-unused = 10
+
+[profiles.home.check]
+read-data = "5%"
+
+[profiles.offsite]
+repository = "s3:https://backup.example.com/example-bucket/alice"
+s3-region = "eu-west-1"
+"#;
+
+    const HOME: &str = "/home/alice";
+
+    fn config(text: &str) -> Result<Config, String> {
+        Config::parse(Path::new("config.toml"), text.to_owned())
+    }
+
+    fn applied(text: &str, profile: &str, args: &[&str]) -> Result<Cli, String> {
+        let mut config = config(text)?;
+        let profile = config.take_profile(profile)?;
+        let mut cli = Cli::try_parse_from(args).map_err(|error| error.to_string())?;
+        config.apply(profile, &mut cli, Some(Path::new(HOME)))?;
+        Ok(cli)
+    }
+
+    #[test]
+    fn a_profile_fills_what_the_command_line_leaves_out() {
+        let cli = applied(EXAMPLE, "home", &["keepsake", "backup"]).unwrap();
+        assert_eq!(
+            cli.repo.as_deref(),
+            Some(std::ffi::OsStr::new(
+                "sftp://alice@backup.example.com/srv/keepsake"
+            ))
+        );
+        assert_eq!(
+            cli.password_file.as_deref(),
+            Some(Path::new("/home/alice/.config/keepsake/home.passphrase"))
+        );
+        assert_eq!(cli.retries, Some(8));
+        assert_eq!(cli.limit_upload, Some(2048));
+        let Command::Backup {
+            paths,
+            tags,
+            exclude,
+            ..
+        } = &cli.command
+        else {
+            panic!("not a backup: {:?}", cli.command);
+        };
+        assert_eq!(
+            paths,
+            &[
+                PathBuf::from("/home/alice/Documents"),
+                PathBuf::from("/home/alice/Pictures")
+            ]
+        );
+        assert_eq!(tags, &["daily"]);
+        assert_eq!(exclude.patterns, ["*.tmp", "/home/alice/Documents/scratch"]);
+        assert_eq!(
+            exclude.files,
+            [PathBuf::from("/home/alice/.config/keepsake/home.exclude")]
+        );
+        assert_eq!(exclude.markers, [OsString::from(".nobackup")]);
+        assert!(exclude.exclude_caches && exclude.one_file_system);
+    }
+
+    #[test]
+    fn the_command_line_wins_and_exclusions_add_up() {
+        let cli = applied(
+            EXAMPLE,
+            "home",
+            &[
+                "keepsake",
+                "--repo",
+                "/srv/other",
+                "--retries",
+                "0",
+                "backup",
+                "/home/alice/Music",
+                "--tag",
+                "manual",
+                "--exclude",
+                "!/home/alice/Documents/scratch/keep",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cli.repo.as_deref(),
+            Some(std::ffi::OsStr::new("/srv/other"))
+        );
+        assert_eq!(cli.retries, Some(0));
+        let Command::Backup {
+            paths,
+            tags,
+            exclude,
+            ..
+        } = &cli.command
+        else {
+            panic!("not a backup: {:?}", cli.command);
+        };
+        assert_eq!(paths, &[PathBuf::from("/home/alice/Music")]);
+        assert_eq!(tags, &["manual"]);
+        // Las del perfil primero: la de la línea de órdenes puede recuperar lo que dejan fuera.
+        assert_eq!(
+            exclude.patterns,
+            [
+                "*.tmp",
+                "/home/alice/Documents/scratch",
+                "!/home/alice/Documents/scratch/keep"
+            ]
+        );
+    }
+
+    #[test]
+    fn forget_takes_the_whole_policy_from_one_place() {
+        let cli = applied(EXAMPLE, "home", &["keepsake", "forget"]).unwrap();
+        let Command::Forget {
+            policy, group_by, ..
+        } = &cli.command
+        else {
+            panic!("not a forget: {:?}", cli.command);
+        };
+        let policy = policy.policy();
+        assert_eq!((policy.daily, policy.weekly, policy.monthly), (7, 4, 12));
+        assert_eq!(
+            *group_by,
+            Some(GroupBy {
+                host: true,
+                paths: false,
+                tags: false
+            })
+        );
+
+        let cli = applied(EXAMPLE, "home", &["keepsake", "forget", "--keep-last", "3"]).unwrap();
+        let Command::Forget { policy, .. } = &cli.command else {
+            panic!("not a forget: {:?}", cli.command);
+        };
+        let policy = policy.policy();
+        assert_eq!((policy.last, policy.daily, policy.monthly), (3, 0, 0));
+    }
+
+    #[test]
+    fn prune_and_check_settings_come_from_the_profile() {
+        let cli = applied(EXAMPLE, "home", &["keepsake", "prune"]).unwrap();
+        let Command::Prune {
+            margin, max_unused, ..
+        } = &cli.command
+        else {
+            panic!("not a prune: {:?}", cli.command);
+        };
+        assert_eq!(*margin, Some(Duration::from_secs(48 * 3600)));
+        assert_eq!(*max_unused, Some(10));
+
+        let cli = applied(EXAMPLE, "home", &["keepsake", "check"]).unwrap();
+        let Command::Check { read_data, .. } = &cli.command else {
+            panic!("not a check: {:?}", cli.command);
+        };
+        assert_eq!(*read_data, Some(0.05));
+
+        let cli = applied(EXAMPLE, "offsite", &["keepsake", "check"]).unwrap();
+        assert_eq!(
+            cli.repo.as_deref(),
+            Some(std::ffi::OsStr::new(
+                "s3:https://backup.example.com/example-bucket/alice"
+            ))
+        );
+        assert_eq!(cli.s3_region.as_deref(), Some("eu-west-1"));
+        let Command::Check { read_data, .. } = &cli.command else {
+            panic!("not a check: {:?}", cli.command);
+        };
+        assert_eq!(*read_data, None);
+    }
+
+    #[test]
+    fn read_data_takes_numbers_and_percent_strings() {
+        for (value, expected) in [("10", 0.1), ("2.5", 0.025), ("\"100%\"", 1.0)] {
+            let text = format!("[profiles.a.check]\nread-data = {value}\n");
+            let cli = applied(&text, "a", &["keepsake", "check"]).unwrap();
+            let Command::Check { read_data, .. } = &cli.command else {
+                panic!("not a check");
+            };
+            assert_eq!(*read_data, Some(expected), "{value}");
+        }
+    }
+
+    fn error_of(text: &str) -> String {
+        match applied(text, "a", &["keepsake", "backup"]) {
+            Ok(cli) => panic!("{text:?} was accepted: {cli:?}"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn mistakes_name_the_line() {
+        let cases = [
+            (
+                "[profiles.a]\nrepository = \"/srv/r\"\nretires = 3\n",
+                "line 3",
+            ),
+            (
+                "[profiles.a]\n\n[profiles.a.prune]\nmargin = \"1 fortnight\"\n",
+                "line 4",
+            ),
+            ("[profiles.a.prune]\nmax-unused = 120\n", "line 2"),
+            ("[profiles.a.forget]\ngroup-by = \"host,owner\"\n", "line 2"),
+            ("[profiles.a.check]\nread-data = 0\n", "line 2"),
+            ("[profiles.a.backup]\nthreads = 0\n", "line 2"),
+            ("[profiles.a]\nrepository = 3\n", "line 2"),
+            ("[profile.a]\n", "line 1"),
+        ];
+        for (text, line) in cases {
+            let error = error_of(text);
+            assert!(error.contains(line), "{text:?}: {error}");
+            assert!(error.starts_with("config.toml"), "{text:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn relative_paths_are_refused_with_their_line() {
+        let error = error_of("[profiles.a]\n\n[profiles.a.backup]\npaths = [\"Documents\"]\n");
+        assert!(error.contains("line 4"), "{error}");
+        assert!(error.contains("\"Documents\" is relative"), "{error}");
+        let error = error_of("[profiles.a]\nrepository = \"backups\"\n");
+        assert!(error.contains("line 2"), "{error}");
+    }
+
+    #[test]
+    fn a_tilde_needs_a_home() {
+        let mut config = config("[profiles.a]\npassword-file = \"~/p\"\n").unwrap();
+        let profile = config.take_profile("a").unwrap();
+        let mut cli = Cli::try_parse_from(["keepsake", "snapshots"]).unwrap();
+        let error = config.apply(profile, &mut cli, None).unwrap_err();
+        assert!(error.contains("HOME is not set"), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_profile_lists_the_known_ones() {
+        let mut example = config(EXAMPLE).unwrap();
+        let error = example.take_profile("work").err().unwrap();
+        assert!(error.contains("home, offsite"), "{error}");
+        let mut empty = config("").unwrap();
+        let error = empty.take_profile("work").err().unwrap();
+        assert!(error.contains("has no profiles"), "{error}");
+    }
+}
