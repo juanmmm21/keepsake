@@ -653,6 +653,58 @@ fn restore_filters_previews_and_only_overwrites_when_asked() {
     assert!(unlocked.contains("0 locks removed"), "{unlocked}");
 }
 
+/// El id corto que imprime `backup` («snapshot 1a2b3c4d saved...»).
+fn saved_id(output: &str) -> String {
+    let start = output.find("snapshot ").unwrap() + "snapshot ".len();
+    output[start..start + 8].to_owned()
+}
+
+#[test]
+fn diff_lists_what_changed_between_two_backups() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir_all(src.join("docs")).unwrap();
+    fs::write(src.join("docs/report.txt"), b"the report").unwrap();
+    fs::write(src.join("docs/old.txt"), b"old").unwrap();
+    fs::write(src.join("song.bin"), generated(20_000, 5)).unwrap();
+    env.ok(&[os("init")]);
+    let first = saved_id(&env.ok(&[os("backup"), src.as_os_str()]));
+
+    fs::remove_file(src.join("docs/old.txt")).unwrap();
+    fs::write(src.join("docs/report.txt"), b"the report, longer").unwrap();
+    fs::create_dir_all(src.join("photos")).unwrap();
+    fs::write(src.join("photos/a.jpg"), generated(1_000, 9)).unwrap();
+    let second = saved_id(&env.ok(&[os("backup"), src.as_os_str()]));
+
+    let out = env.ok(&[os("diff"), os(&first), os(&second)]);
+    let src = src.display();
+    for line in [
+        format!("- {src}/docs/old.txt"),
+        format!("M {src}/docs/report.txt"),
+        format!("+ {src}/photos/"),
+        format!("+ {src}/photos/a.jpg"),
+    ] {
+        assert!(
+            out.lines().any(|candidate| candidate == line),
+            "{line}\n{out}"
+        );
+    }
+    assert!(!out.contains("song.bin"), "{out}");
+    assert!(out.contains(&format!("from snapshot {first} (")), "{out}");
+    assert!(
+        out.contains("1018 B of files added or changed, 13 B removed or replaced"),
+        "{out}"
+    );
+
+    let same = env.ok(&[os("diff"), os(&second), os("latest")]);
+    assert!(same.ends_with("no differences\n"), "{same}");
+    let missing = env.keepsake(&[os("diff"), os(&first), os("ffffffff")]);
+    assert!(!missing.status.success());
+
+    let unlocked = env.ok(&[os("unlock"), os("--all")]);
+    assert!(unlocked.contains("0 locks removed"), "{unlocked}");
+}
+
 #[test]
 fn a_bad_exclude_pattern_fails_before_asking_anything() {
     let env = Env::new();
