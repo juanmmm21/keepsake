@@ -1,5 +1,6 @@
 # Compilación de Cargo
 /target/
+/dist/
 **/*.rs.bk
 *.pdb
 
