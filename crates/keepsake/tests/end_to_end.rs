@@ -88,6 +88,8 @@ impl Env {
             .args(args)
             .env_remove("KEEPSAKE_REPOSITORY")
             .env_remove("KEEPSAKE_PASSWORD_FILE")
+            .env_remove("KEEPSAKE_PROFILE")
+            .env_remove("KEEPSAKE_CONFIG")
             // Nunca la caché real de quien lance las pruebas.
             .env("KEEPSAKE_CACHE_DIR", &self.cache)
             // Los periodos de `forget` se cuentan en la zona local: fija para que no dependa de
@@ -1210,4 +1212,126 @@ fn repair_index_brings_back_a_repository_that_lost_its_indexes() {
     );
     let again = env.ok(&[os("repair"), os("index")]);
     assert!(again.trim_end().ends_with("nothing to repair"), "{again}");
+}
+
+/// Solo con el perfil: ni `--repo`, ni frase, ni rutas en la línea de órdenes.
+fn with_profile(env: &Env, config: &Path, args: &[&OsStr]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_keepsake"))
+        .arg("--config")
+        .arg(config)
+        .arg("--profile")
+        .arg("daily")
+        .args(args)
+        .env_remove("KEEPSAKE_REPOSITORY")
+        .env_remove("KEEPSAKE_PASSWORD_FILE")
+        .env_remove("KEEPSAKE_PROFILE")
+        .env_remove("KEEPSAKE_RETRIES")
+        .env("KEEPSAKE_CACHE_DIR", &env.cache)
+        .env("TZ", "UTC")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_profile_drives_backup_forget_and_check() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir_all(src.join("build")).unwrap();
+    fs::write(src.join("notes.txt"), b"notes").unwrap();
+    fs::write(src.join("build/out.bin"), b"artifact").unwrap();
+    fs::write(src.join("scratch.tmp"), b"scratch").unwrap();
+    let config = env.root.join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[profiles.daily]\n\
+             repository = {repo:?}\n\
+             password-file = {password:?}\n\
+             \n\
+             [profiles.daily.backup]\n\
+             paths = [{src:?}]\n\
+             tags = [\"scheduled\"]\n\
+             exclude = [\"build/\"]\n\
+             \n\
+             [profiles.daily.forget]\n\
+             keep-last = 1\n\
+             \n\
+             [profiles.daily.check]\n\
+             read-data = 100\n",
+            repo = env.repo.to_str().unwrap(),
+            password = env.password.to_str().unwrap(),
+            src = src.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    let ok = |args: &[&OsStr]| {
+        let output = with_profile(&env, &config, args);
+        assert!(
+            output.status.success(),
+            "keepsake {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    ok(&[os("init")]);
+    ok(&[os("backup")]);
+    // Una exclusión de la línea de órdenes se suma a las del perfil.
+    ok(&[os("backup"), os("--exclude"), os("*.tmp")]);
+    let snapshots = ok(&[os("snapshots")]);
+    assert_eq!(snapshots.lines().count(), 2, "{snapshots}");
+    assert!(snapshots.contains("[scheduled]"), "{snapshots}");
+    let listing = ok(&[os("ls"), os("latest")]);
+    assert!(listing.contains("notes.txt"), "{listing}");
+    assert!(!listing.contains("out.bin"), "{listing}");
+    assert!(!listing.contains("scratch.tmp"), "{listing}");
+
+    let plan = ok(&[os("forget")]);
+    assert!(plan.contains("1 snapshot to keep, 1 to remove"), "{plan}");
+    // Una regla dada a mano sustituye a toda la política del perfil.
+    let plan = ok(&[os("forget"), os("--keep-last"), os("2")]);
+    assert!(plan.contains("2 snapshots to keep, 0 to remove"), "{plan}");
+
+    let checked = ok(&[os("check")]);
+    assert!(
+        checked.contains("packs read") || checked.contains("pack read"),
+        "{checked}"
+    );
+    assert!(checked.trim_end().ends_with("no errors found"), "{checked}");
+
+    let output = with_profile(&env, &env.root.join("missing.toml"), &[os("snapshots")]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("missing.toml"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_broken_configuration_names_the_file_and_line() {
+    let env = Env::new();
+    let config = env.root.join("config.toml");
+    fs::write(
+        &config,
+        "[profiles.daily]\nrepository = \"/srv/r\"\nkeep-daily = 7\n",
+    )
+    .unwrap();
+    let output = with_profile(&env, &config, &[os("snapshots")]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("config.toml"), "{stderr}");
+    assert!(stderr.contains("line 3"), "{stderr}");
+    assert!(stderr.contains("keep-daily"), "{stderr}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_keepsake"))
+        .arg("--config")
+        .arg(&config)
+        .arg("snapshots")
+        .env_remove("KEEPSAKE_PROFILE")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("needs --profile"), "{stderr}");
 }
