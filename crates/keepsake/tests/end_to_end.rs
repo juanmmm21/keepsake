@@ -1714,7 +1714,8 @@ fn schedule_writes_units_whose_commands_back_up_and_maintain() {
     let config = scheduled_profile(
         &env,
         "[profiles.daily.schedule]\nbackup = \"daily 02:30\"\nmaintenance = \"weekly sun 04:00\"\n\
-         [profiles.daily.notify]\ncommand = \"true\"\nstale-after = \"2d\"\n",
+         [profiles.daily.notify]\ncommand = \"true\"\nstale-after = \"2d\"\n\
+         [profiles.daily.drill]\nsample = 5\n",
     );
     let dir = env.root.join("units");
     let args = [os("--system"), os("systemd"), os("--dir"), dir.as_os_str()];
@@ -1737,12 +1738,19 @@ fn schedule_writes_units_whose_commands_back_up_and_maintain() {
 
     let watch = fs::read_to_string(dir.join("keepsake-daily-watch.service")).unwrap();
 
-    // Lo que lanzaría systemd, lanzado a mano: una copia, después forget, prune y check, y la
-    // vigilancia, que ve la copia recién hecha.
+    // Lo que lanzaría systemd, lanzado a mano: una copia, después forget, prune, check y el
+    // simulacro, y la vigilancia, que ve la copia recién hecha.
     let mut commands = exec_starts(&backup);
     commands.extend(exec_starts(&maintenance));
     commands.extend(exec_starts(&watch));
-    assert_eq!(commands.len(), 5, "{backup}{maintenance}{watch}");
+    assert_eq!(commands.len(), 6, "{backup}{maintenance}{watch}");
+    assert_eq!(
+        exec_starts(&maintenance)
+            .iter()
+            .map(|words| words[5..].join(" "))
+            .collect::<Vec<_>>(),
+        ["forget --apply", "prune", "check", "drill"]
+    );
     for words in commands {
         let output = Command::new(&words[0])
             .args(&words[1..])
@@ -1931,4 +1939,101 @@ fn schedule_enable_starts_the_timers_with_the_system_tool() {
              keepsake-daily-maintenance.timer\n"
         );
     }
+}
+
+/// Escribe en el fichero sin cambiar su tamaño y le devuelve la fecha que tenía: lo que una
+/// copia incremental no vería, y el simulacro sí.
+fn overwrite_keeping_stamp(path: &Path, content: &[u8]) {
+    let before = fs::metadata(path).unwrap();
+    assert_eq!(before.len(), content.len() as u64);
+    fs::write(path, content).unwrap();
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+}
+
+#[test]
+fn drill_compares_a_sample_with_the_disk_and_fails_on_a_mismatch() {
+    let env = Env::new();
+    let src = env.root.join("src");
+    fs::create_dir_all(src.join("nested")).unwrap();
+    fs::write(src.join("big.bin"), generated(300_000, 3)).unwrap();
+    fs::write(src.join("nested/notes.txt"), b"some notes").unwrap();
+    fs::write(src.join("gone.txt"), b"soon removed").unwrap();
+    fs::write(src.join("empty"), b"").unwrap();
+    env.ok(&[os("init")]);
+    env.ok(&[os("backup"), src.as_os_str()]);
+
+    let out = env.ok(&[os("drill"), os("--sample"), os("100%")]);
+    assert!(
+        out.contains("restored 3 of 3 files in memory") && out.contains("3 identical"),
+        "{out}"
+    );
+    assert!(out.ends_with("no errors found\n"), "{out}");
+    let out = env.ok(&[os("drill"), os("--sample=1")]);
+    assert!(out.contains("restored 1 of 3 files"), "{out}");
+
+    // Lo cambiado o borrado desde la copia se restaura, pero no es un fallo.
+    fs::remove_file(src.join("gone.txt")).unwrap();
+    let out = env.ok(&[os("drill"), os("--sample=100%")]);
+    assert!(out.contains("gone.txt is no longer on disk"), "{out}");
+    assert!(out.contains("1 gone from disk"), "{out}");
+
+    // Mismo tamaño y fecha, otro contenido: fallo con la ruta y el byte.
+    overwrite_keeping_stamp(&src.join("nested/notes.txt"), b"some NOTES");
+    let output = env.keepsake(&[os("drill"), os("--sample=100%")]);
+    assert_eq!(output.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        out.contains("error: ")
+            && out.contains("nested/notes.txt differs from the backup from byte 5"),
+        "{out}"
+    );
+    assert!(out.contains("1 file failed the drill"), "{out}");
+
+    // Una instantánea de otro equipo solo se restaura en memoria.
+    let output = env.keepsake(&[
+        os("drill"),
+        os("latest"),
+        os("--host"),
+        os("another-machine"),
+        os("--sample=100%"),
+    ]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not compared with this disk"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("3 not compared"));
+    // Sin instantánea dada, la última de ese equipo, que no hay.
+    let output = env.keepsake(&[os("drill"), os("--host"), os("another-machine")]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no snapshot of host"));
+
+    let output = env.keepsake(&[os("drill"), os("--sample=0")]);
+    assert!(!output.status.success());
+    let output = env.keepsake(&[os("drill"), os("--sample=many")]);
+    assert!(!output.status.success());
+}
+
+#[test]
+fn a_failed_drill_with_a_profile_runs_the_notify_command() {
+    let env = Env::new();
+    let (config, notices) = notifying_profile(&env, "[profiles.daily.drill]\nsample = \"100%\"\n");
+    assert!(with_profile(&env, &config, &[os("init")]).status.success());
+    assert!(
+        with_profile(&env, &config, &[os("backup")])
+            .status
+            .success()
+    );
+    let out = stdout_of(&with_profile(&env, &config, &[os("drill")]));
+    assert!(out.contains("restored 1 of 1 file"), "{out}");
+    assert!(notices_of(&notices).is_empty());
+
+    overwrite_keeping_stamp(&env.root.join("src").join("notes.txt"), b"NOTES");
+    let output = with_profile(&env, &config, &[os("drill")]);
+    assert_eq!(output.status.code(), Some(1));
+    let seen = notices_of(&notices);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].starts_with("failure|daily|drill|"), "{seen:?}");
 }
