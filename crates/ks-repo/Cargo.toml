@@ -21,6 +21,7 @@ russh-sftp.workspace = true
 getrandom.workspace = true
 nix.workspace = true
 jiff.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

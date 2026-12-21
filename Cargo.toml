@@ -39,6 +39,9 @@ jiff = "1.1"
 nix = { version = "0.31", default-features = false, features = ["signal"] }
 russh-sftp = { version = "4", features = ["raw-string"] }
 toml = "1.2"
+keyring-core = "1.1"
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
