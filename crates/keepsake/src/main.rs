@@ -20,10 +20,11 @@ use clap::{Parser, Subcommand};
 use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Snapshot, Timestamp};
 use ks_repo::{
     Backend, BackupOptions, BackupProgress, BackupSummary, CheckOptions, CheckReport, DrillOptions,
-    DrillOutcome, DrillReport, DrillSample, Exclusions, GroupBy, GroupKey, GroupPlan, IndexProblem,
-    LocalBackend, LockKind, PruneOptions, PruneReport, Rate, ReadData, RepairOptions, RepairReport,
-    RepoError, RepoLock, Repository, RetentionPolicy, RetryEvent, RetryPolicy, RetryingBackend,
-    S3Backend, S3Config, S3Credentials, SftpBackend, SftpConfig, ThrottledBackend,
+    DrillOutcome, DrillReport, DrillSample, EntryKind, Exclusions, GroupBy, GroupKey, GroupPlan,
+    IndexProblem, LocalBackend, LockKind, PruneOptions, PruneReport, Rate, ReadData, RepairOptions,
+    RepairReport, RepoError, RepoLock, Repository, RestoreAction, RestoreFilter, RestoreOptions,
+    RestorePlan, RetentionPolicy, RetryEvent, RetryPolicy, RetryingBackend, S3Backend, S3Config,
+    S3Credentials, SftpBackend, SftpConfig, ThrottledBackend,
 };
 
 /// Encrypted, deduplicated backups to a local folder, SFTP or S3-compatible storage.
@@ -171,13 +172,37 @@ enum Command {
         /// Snapshot id (or a unique prefix of it), or `latest`.
         snapshot: String,
     },
-    /// Restore a snapshot into a new or empty folder.
+    /// Restore a snapshot, or part of it, into a folder. Nothing already there is touched unless
+    /// --overwrite is given: folders already in place are reused, and anything else in the way
+    /// stops the restore before a single file is written.
+    ///
+    /// Files keep their full path from the snapshot under the target: /home/alice/a.txt
+    /// restored into /tmp/r lands at /tmp/r/home/alice/a.txt (use --target / to put files back
+    /// where they were, with --overwrite).
     Restore {
         /// Snapshot id (or a unique prefix of it), or `latest`.
         snapshot: String,
-        /// Folder to restore into; it must not exist or be empty.
+        /// Folder to restore into. It is created if it does not exist.
         #[arg(long)]
         target: PathBuf,
+        /// Only restore what matches this pattern (gitignore syntax, on the path in the
+        /// snapshot, such as `/home/alice/docs` or `*.pdf`; can be repeated). A matching folder
+        /// brings all its contents; the folders leading to it are created without the snapshot's
+        /// permissions and times.
+        #[arg(long = "include", value_name = "PATTERN")]
+        include: Vec<String>,
+        /// Leave out what matches this pattern (same syntax as --include; can be repeated).
+        #[arg(long = "exclude", value_name = "PATTERN")]
+        exclude: Vec<String>,
+        /// Replace files and links already in the target. Each one is written next to it and
+        /// renamed over it, so it is never left half written; files already identical are not
+        /// rewritten, only given the snapshot's permissions and time. Folders are never replaced.
+        #[arg(long)]
+        overwrite: bool,
+        /// Only list what would be written (+ new, ~ replaced, = already identical) and what is
+        /// in the way (!), without writing anything.
+        #[arg(long)]
+        dry_run: bool,
         /// Do not lock the repository, for one that cannot be written to (a read-only copy).
         /// A prune running at the same time could then remove data this restore needs.
         #[arg(long)]
@@ -648,6 +673,111 @@ fn drill_text(id: &ks_core::ObjectId, snapshot: &Snapshot, report: &DrillReport)
     } else {
         format!("{} failed the drill", format::count(failures, "file"))
     });
+    lines
+}
+
+/// `restore` ya con el repositorio abierto y bloqueado, para soltar el bloqueo pase lo que pase.
+fn restore_command(
+    repo: &Repository,
+    query: &str,
+    target: &std::path::Path,
+    options: &RestoreOptions,
+    dry_run: bool,
+    monitor: Option<&ks_repo::LockMonitor>,
+    out: &mut impl Write,
+) -> Result<ExitCode, String> {
+    let print_error = |error: std::io::Error| format!("cannot write the output: {error}");
+    let (id, snapshot) = repo
+        .find_snapshot(query)
+        .map_err(|error| error.to_string())?;
+    let short = &id.to_hex()[..8];
+    if dry_run {
+        let plan = ks_repo::plan_restore(repo, &snapshot, target, options)
+            .map_err(|error| error.to_string())?;
+        for line in restore_plan_text(short, &plan) {
+            writeln!(out, "{line}").map_err(print_error)?;
+        }
+        return Ok(if plan.conflicts().is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+    let summary = ks_repo::restore_with(repo, &snapshot, target, monitor, options)
+        .map_err(|error| error.to_string())?;
+    let mut line = format!(
+        "restored snapshot {short} into {}: {} files, {} folders, {} links, {}",
+        target.display(),
+        summary.files,
+        summary.dirs,
+        summary.symlinks,
+        format::bytes(summary.bytes_written)
+    );
+    if summary.replaced > 0 {
+        line.push_str(&format!(", {} replaced", summary.replaced));
+    }
+    if summary.unchanged > 0 {
+        line.push_str(&format!(", {} already identical", summary.unchanged));
+    }
+    writeln!(out, "{line}").map_err(print_error)?;
+    if summary.ownership_skipped > 0 {
+        eprintln!(
+            "note: owner not restored on {} entries (only root can change it)",
+            summary.ownership_skipped
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn restore_plan_text(short: &str, plan: &RestorePlan) -> Vec<String> {
+    let mut lines = Vec::new();
+    let (mut new, mut replaced, mut unchanged, mut bytes) = (0u64, 0u64, 0u64, 0u64);
+    for entry in plan.entries() {
+        let sign = match entry.action {
+            // Una carpeta que ya está no se escribe: no hace falta listarla.
+            RestoreAction::Merge => continue,
+            RestoreAction::Create => {
+                new += 1;
+                '+'
+            }
+            RestoreAction::Replace => {
+                replaced += 1;
+                '~'
+            }
+            RestoreAction::Unchanged => {
+                unchanged += 1;
+                '='
+            }
+        };
+        let path = entry.path.display();
+        lines.push(match entry.kind {
+            EntryKind::Dir => format!("{sign} {path}/"),
+            EntryKind::Symlink => format!("{sign} {path} (link)"),
+            EntryKind::File { size } => {
+                if matches!(entry.action, RestoreAction::Create | RestoreAction::Replace) {
+                    bytes += size;
+                }
+                format!("{sign} {path}  {}", format::bytes(size))
+            }
+        });
+    }
+    for conflict in plan.conflicts() {
+        lines.push(format!("! {conflict}"));
+    }
+    lines.push(format!(
+        "dry run of snapshot {short} into {}: would write {new} new and replace {replaced} \
+         entries ({}), {unchanged} already identical, {} in the way",
+        plan.target().display(),
+        format::bytes(bytes),
+        plan.conflicts().len()
+    ));
+    if !plan.conflicts().is_empty() {
+        lines.push(
+            "nothing would be restored while something is in the way: restore into another \
+             folder, or use --overwrite to replace files and links (folders are never replaced)"
+                .to_owned(),
+        );
+    }
     lines
 }
 
@@ -1520,39 +1650,35 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Restore {
             snapshot,
             target,
+            include,
+            exclude,
+            overwrite,
+            dry_run,
             no_lock,
         } => {
+            let options = RestoreOptions {
+                filter: RestoreFilter::new(include, exclude).map_err(|error| error.to_string())?,
+                overwrite: *overwrite,
+            };
             let repo = open(&cli)?;
             let held = if *no_lock {
                 None
             } else {
                 Some(lock(&repo, LockKind::Shared)?)
             };
-            let (id, snapshot) = repo
-                .find_snapshot(snapshot)
-                .map_err(|error| error.to_string())?;
-            let summary =
-                ks_repo::restore(&repo, &snapshot, target).map_err(|error| error.to_string())?;
-            writeln!(
-                out,
-                "restored snapshot {} into {}: {} files, {} folders, {} links, {}",
-                &id.to_hex()[..8],
-                target.display(),
-                summary.files,
-                summary.dirs,
-                summary.symlinks,
-                format::bytes(summary.bytes_written)
-            )
-            .map_err(print_error)?;
+            let result = restore_command(
+                &repo,
+                snapshot,
+                target,
+                &options,
+                *dry_run,
+                held.as_ref().map(RepoLock::monitor).as_ref(),
+                &mut out,
+            );
             if let Some(held) = held {
                 release(held);
             }
-            if summary.ownership_skipped > 0 {
-                eprintln!(
-                    "note: owner not restored on {} entries (only root can change it)",
-                    summary.ownership_skipped
-                );
-            }
+            return result;
         }
         Command::Forget {
             policy,
