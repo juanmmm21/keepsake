@@ -1,0 +1,90 @@
+name: release
+
+# Al subir una etiqueta vX.Y.Z: compila los binarios en cada plataforma, los prueba de verdad
+# (copia, comprobación y restauración), los empaqueta con su SHA-256 y deja una release en
+# borrador. Publicarla es un paso a mano. Lanzado a mano desde la pestaña Actions hace todo menos
+# la release, para probar el workflow sin etiquetar nada.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 y no la última: el binario pide la glibc con la que se compila, y así
+          # arranca en cualquier distribución con glibc 2.35 o más nueva.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: version
+        id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            echo "version=$GITHUB_REF_NAME" >>"$GITHUB_OUTPUT"
+          else
+            version=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"$/\1/p;}' Cargo.toml)
+            echo "version=v$version" >>"$GITHUB_OUTPUT"
+          fi
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p keepsake
+      - run: scripts/smoke-test.sh target/${{ matrix.target }}/release/keepsake
+      - run: scripts/package-release.sh ${{ matrix.target }} ${{ steps.version.outputs.version }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: keepsake-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: draft release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: keepsake-*
+          merge-multiple: true
+      - name: checksums
+        working-directory: dist
+        run: |
+          sha256sum -c ./*.sha256
+          cat ./*.sha256 >SHA256SUMS
+      - name: create draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "keepsake $TAG" --generate-notes
