@@ -6,9 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ks_core::{
-    BlobType, ChunkerParams, EncodedBlob, FilesCache, Index, IndexFile, KdfParams, KeyFile,
-    MasterKey, ObjectId, Passphrase, PendingDeletion, RepoConfig, Snapshot, Tree, decode_blob,
-    encode_blob,
+    BlobLocation, BlobType, ChunkerParams, EncodedBlob, FilesCache, Index, IndexFile, KdfParams,
+    KeyFile, MasterKey, ObjectId, Passphrase, PendingDeletion, RepoConfig, Snapshot, Tree,
+    decode_blob, encode_blob,
 };
 
 use crate::backend::{Backend, BackendError};
@@ -24,6 +24,7 @@ pub(crate) struct WriteParts<'a> {
     pub backend: &'a dyn Backend,
     pub key: &'a MasterKey,
     pub index: &'a Index,
+    pub cache: Option<&'a Cache>,
     pub packer: &'a mut Packer,
     pub uploader: &'a mut Uploader,
 }
@@ -183,10 +184,13 @@ impl Repository {
             }
         }
         let mut index = Index::with_doomed_packs(doomed);
+        let mut packs = HashSet::new();
         for (_, file) in self.load_index_files()? {
+            packs.extend(file.packs.iter().map(|pack| pack.id));
             index.insert_file(&file);
         }
         self.index = index;
+        self.drop_stale_cached_packs(&packs);
         Ok(())
     }
 
@@ -315,6 +319,20 @@ impl Repository {
         }
     }
 
+    /// Los paquetes que ya no nombra ningún índice (los quitó un prune) salen de la caché.
+    fn drop_stale_cached_packs(&mut self, indexed: &HashSet<ObjectId>) {
+        let Some(cache) = &self.cache else { return };
+        let result = cache.cached_packs().and_then(|cached| {
+            cached
+                .iter()
+                .filter(|id| !indexed.contains(id))
+                .try_for_each(|id| cache.remove_pack(id))
+        });
+        if let Err(error) = result {
+            self.cache_warnings.push(error.to_string());
+        }
+    }
+
     pub fn cache(&self) -> Option<&Cache> {
         self.cache.as_ref()
     }
@@ -410,6 +428,7 @@ impl Repository {
             backend: self.backend.as_ref(),
             key: &self.key,
             index: &self.index,
+            cache: self.cache.as_ref(),
             packer: &mut self.packer,
             uploader: &mut self.uploader,
         }
@@ -481,7 +500,13 @@ impl Repository {
     }
 
     pub fn load_tree(&self, id: &ObjectId) -> RepoResult<Tree> {
-        load_tree(self.backend.as_ref(), &self.key, &self.index, id)
+        load_tree(
+            self.backend.as_ref(),
+            &self.key,
+            &self.index,
+            self.cache.as_ref(),
+            id,
+        )
     }
 
     /// La última instantánea del mismo equipo con las mismas rutas (en cualquier orden): la
@@ -597,14 +622,57 @@ pub(crate) fn read_blob(
     Ok(decode_blob(key, blob_type, id, &bytes)?)
 }
 
+/// Lee un árbol, de la copia local de su paquete si hay caché. Lo de la caché se autentica igual
+/// que lo del almacén; si no vale, se quita y se lee del almacén.
 pub(crate) fn load_tree(
     backend: &dyn Backend,
     key: &MasterKey,
     index: &Index,
+    cache: Option<&Cache>,
     id: &ObjectId,
 ) -> RepoResult<Tree> {
+    let location = index
+        .get(BlobType::Tree, id)
+        .ok_or(RepoError::MissingBlob {
+            blob_type: BlobType::Tree,
+            id: *id,
+        })?;
+    if let Some(cache) = cache
+        && let Some(bytes) = cached_tree_bytes(backend, cache, location)
+    {
+        if let Ok(plain) = decode_blob(key, BlobType::Tree, id, &bytes) {
+            return Ok(Tree::from_bytes(id, &plain)?);
+        }
+        // Copia local dañada. Si ni se puede quitar, cada lectura volverá a fallar aquí y a
+        // tirar del almacén: más lento, nunca un árbol malo.
+        let _ = cache.remove_pack(&location.pack);
+    }
     let bytes = read_blob(backend, key, index, BlobType::Tree, id)?;
     Ok(Tree::from_bytes(id, &bytes)?)
+}
+
+/// Los bytes de un árbol desde la copia local de su paquete, bajándolo entero la primera vez
+/// (los paquetes de árboles solo tienen árboles: lo que se baja de más es lo que se va a leer
+/// después). `None` si no se puede: entonces se lee solo ese trozo del almacén, como siempre.
+fn cached_tree_bytes(
+    backend: &dyn Backend,
+    cache: &Cache,
+    location: &BlobLocation,
+) -> Option<Vec<u8>> {
+    if let Ok(Some(bytes)) = cache.read_pack_range(&location.pack, location.range()) {
+        return Some(bytes);
+    }
+    let pack = backend.get(&ObjectRef::Pack(location.pack), None).ok()?;
+    if ObjectId::of_stored(&pack) != location.pack {
+        return None;
+    }
+    let range = location.range();
+    let bytes = pack
+        .get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)?
+        .to_vec();
+    // Sin poder guardarla, este árbol sale igual de lo bajado; solo se pierde el atajo.
+    let _ = cache.write_pack(&location.pack, &pack);
+    Some(bytes)
 }
 
 #[cfg(test)]

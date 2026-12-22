@@ -1,10 +1,12 @@
 //! Caché local por equipo, en una carpeta por repositorio (`<raíz>/<id del repositorio>`):
-//! copia de los `index/` para no bajarlos en cada orden y la caché de ficheros de la última copia
-//! de cada origen. Es solo un atajo: lo que contiene se vuelve a autenticar al leerlo, y si falta
+//! copia de los `index/` para no bajarlos en cada orden, de los paquetes de árboles (una copia
+//! compara cada carpeta con la anterior, y leer miles de árboles de uno en uno de un almacén
+//! remoto se va a minutos) y la caché de ficheros de la última copia de cada origen. Es solo un atajo: lo que contiene se vuelve a autenticar al leerlo, y si falta
 //! o está dañada se reconstruye desde el almacén.
 
-use std::fs::{self, DirBuilder};
-use std::io::{self, Write};
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -21,6 +23,7 @@ const CACHEDIR_TAG_CONTENT: &str = "Signature: 8a477f597d28d172789f06886806bc55\
 
 const INDEX_DIR: &str = "index";
 const FILES_DIR: &str = "files";
+const PACKS_DIR: &str = "packs";
 
 #[derive(Debug, Clone)]
 pub struct Cache {
@@ -57,6 +60,7 @@ impl Cache {
         let dir = root.join(repo_id.to_hex());
         private_dir(&dir.join(INDEX_DIR))?;
         private_dir(&dir.join(FILES_DIR))?;
+        private_dir(&dir.join(PACKS_DIR))?;
         let tag = root.join(CACHEDIR_TAG);
         if !tag.exists() {
             write_atomic(root, &tag, CACHEDIR_TAG_CONTENT.as_bytes())?;
@@ -86,30 +90,53 @@ impl Cache {
 
     /// Ids de los índices guardados; lo que no tiene nombre de id (temporales) se ignora.
     pub(crate) fn cached_indexes(&self) -> RepoResult<Vec<ObjectId>> {
-        let dir = self.dir.join(INDEX_DIR);
-        let entries =
-            fs::read_dir(&dir).map_err(|error| RepoError::fs("list the cache", &dir, error))?;
-        let mut ids = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|error| RepoError::fs("list the cache", &dir, error))?;
-            if let Some(id) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<ObjectId>().ok())
-            {
-                ids.push(id);
-            }
-        }
-        Ok(ids)
+        list_ids(&self.dir.join(INDEX_DIR))
     }
 
     pub(crate) fn remove_index(&self, id: &ObjectId) -> RepoResult<()> {
-        let path = self.index_path(id);
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(RepoError::fs("remove from the cache", path, error)),
+        remove_optional(&self.index_path(id))
+    }
+
+    fn pack_path(&self, id: &ObjectId) -> PathBuf {
+        self.dir.join(PACKS_DIR).join(id.to_hex())
+    }
+
+    /// Un trozo de la copia local de un paquete; `None` si no está o se queda corta.
+    pub(crate) fn read_pack_range(
+        &self,
+        id: &ObjectId,
+        range: Range<u64>,
+    ) -> RepoResult<Option<Vec<u8>>> {
+        let path = self.pack_path(id);
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(RepoError::fs("read the cache", path, error)),
+        };
+        let Ok(length) = usize::try_from(range.end.saturating_sub(range.start)) else {
+            return Ok(None);
+        };
+        let mut bytes = vec![0; length];
+        let read = file
+            .seek(SeekFrom::Start(range.start))
+            .and_then(|_| file.read_exact(&mut bytes));
+        match read {
+            Ok(()) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(error) => Err(RepoError::fs("read the cache", path, error)),
         }
+    }
+
+    pub(crate) fn write_pack(&self, id: &ObjectId, bytes: &[u8]) -> RepoResult<()> {
+        write_atomic(&self.dir.join(PACKS_DIR), &self.pack_path(id), bytes)
+    }
+
+    pub(crate) fn cached_packs(&self) -> RepoResult<Vec<ObjectId>> {
+        list_ids(&self.dir.join(PACKS_DIR))
+    }
+
+    pub(crate) fn remove_pack(&self, id: &ObjectId) -> RepoResult<()> {
+        remove_optional(&self.pack_path(id))
     }
 
     pub(crate) fn read_files(&self, source: &ObjectId) -> RepoResult<Option<Vec<u8>>> {
@@ -118,6 +145,32 @@ impl Cache {
 
     pub(crate) fn write_files(&self, source: &ObjectId, bytes: &[u8]) -> RepoResult<()> {
         write_atomic(&self.dir.join(FILES_DIR), &self.files_path(source), bytes)
+    }
+}
+
+/// Los ids guardados en una carpeta de la caché; lo que no tiene nombre de id (temporales) se
+/// ignora.
+fn list_ids(dir: &Path) -> RepoResult<Vec<ObjectId>> {
+    let entries = fs::read_dir(dir).map_err(|error| RepoError::fs("list the cache", dir, error))?;
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| RepoError::fs("list the cache", dir, error))?;
+        if let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<ObjectId>().ok())
+        {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+fn remove_optional(path: &Path) -> RepoResult<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(RepoError::fs("remove from the cache", path, error)),
     }
 }
 
@@ -177,6 +230,21 @@ mod tests {
         cache.remove_index(&id).unwrap();
         cache.remove_index(&id).unwrap();
         assert!(cache.cached_indexes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn packs_are_read_by_range_listed_and_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::open(root.path(), &ObjectId::of_stored(b"repo")).unwrap();
+        let id = ObjectId::of_stored(b"pack");
+        assert_eq!(cache.read_pack_range(&id, 0..2).unwrap(), None);
+        cache.write_pack(&id, b"abcdef").unwrap();
+        assert_eq!(cache.read_pack_range(&id, 2..5).unwrap().unwrap(), b"cde");
+        // Un rango que se sale del fichero (copia cortada) es como no tenerlo.
+        assert_eq!(cache.read_pack_range(&id, 4..9).unwrap(), None);
+        assert_eq!(cache.cached_packs().unwrap(), vec![id]);
+        cache.remove_pack(&id).unwrap();
+        assert!(cache.cached_packs().unwrap().is_empty());
     }
 
     #[test]

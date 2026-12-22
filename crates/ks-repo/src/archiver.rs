@@ -27,7 +27,7 @@ use ks_core::{
 };
 
 use crate::backend::Backend;
-use crate::cache::source_id;
+use crate::cache::{Cache, source_id};
 use crate::error::{RepoError, RepoResult};
 use crate::exclude::Exclusions;
 use crate::lock::LockMonitor;
@@ -332,6 +332,7 @@ struct Archiver<'s, 'k> {
     shared: &'s Shared<'k>,
     /// Para leer los árboles de la copia padre.
     backend: &'k dyn Backend,
+    cache: Option<&'k Cache>,
     jobs: SyncSender<FileJob>,
     uploads: SyncSender<Upload>,
     summary: BackupSummary,
@@ -441,6 +442,7 @@ fn archive(
         backend,
         key,
         index,
+        cache,
         packer,
         uploader,
     } = parts;
@@ -492,6 +494,7 @@ fn archive(
         let mut archiver = Archiver {
             shared,
             backend,
+            cache,
             jobs: job_tx,
             uploads: upload_tx,
             summary: BackupSummary::default(),
@@ -592,7 +595,7 @@ impl Archiver<'_, '_> {
     /// sale como nuevo) y se avisa: la copia de ahora no depende de la anterior.
     fn parent_tree(&mut self, id: &ObjectId) -> Option<Tree> {
         let shared = self.shared;
-        match load_tree(self.backend, shared.key, shared.index, id) {
+        match load_tree(self.backend, shared.key, shared.index, self.cache, id) {
             Ok(tree) => Some(tree),
             Err(error) => {
                 self.summary.notes.push(format!(
