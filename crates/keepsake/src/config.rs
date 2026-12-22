@@ -90,6 +90,8 @@ struct BackupSection {
     exclude_if_present: Vec<String>,
     #[serde(default)]
     one_file_system: bool,
+    #[serde(default)]
+    exclude_cloud_only: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -488,6 +490,7 @@ impl Config {
                 );
                 exclude.exclude_caches |= section.exclude_caches;
                 exclude.one_file_system |= section.one_file_system;
+                exclude.exclude_cloud_only |= section.exclude_cloud_only;
             }
             Command::Forget {
                 policy,
@@ -593,6 +596,7 @@ tags = ["daily"]
 exclude = ["*.tmp", "/home/alice/Documents/scratch"]
 exclude-file = ["~/.config/keepsake/home.exclude"]
 exclude-caches = true
+exclude-cloud-only = true
 exclude-if-present = [".nobackup"]
 one-file-system = true
 
@@ -666,7 +670,7 @@ s3-region = "eu-west-1"
             [PathBuf::from("/home/alice/.config/keepsake/home.exclude")]
         );
         assert_eq!(exclude.markers, [OsString::from(".nobackup")]);
-        assert!(exclude.exclude_caches && exclude.one_file_system);
+        assert!(exclude.exclude_caches && exclude.one_file_system && exclude.exclude_cloud_only);
     }
 
     #[test]

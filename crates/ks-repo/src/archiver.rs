@@ -700,7 +700,10 @@ impl Archiver<'_, '_> {
             }
         };
         let file_type = metadata.file_type();
-        if device.is_some() && self.exclusions.excludes_path(path, file_type.is_dir()) {
+        if device.is_some()
+            && (self.exclusions.excludes_path(path, file_type.is_dir())
+                || self.exclusions.leaves_out_cloud_only(&metadata))
+        {
             self.summary.excluded += 1;
             return Ok(None);
         }

@@ -421,6 +421,11 @@ struct ExcludeArgs {
     /// folders.
     #[arg(short = 'x', long)]
     one_file_system: bool,
+    /// On macOS, leave out files and folders that are only in the cloud (iCloud Drive with
+    /// "Optimize Mac Storage", and other file providers) instead of downloading them or failing
+    /// to read them. Does nothing on Linux.
+    #[arg(long)]
+    exclude_cloud_only: bool,
 }
 
 impl ExcludeArgs {
@@ -442,6 +447,7 @@ impl ExcludeArgs {
         builder
             .exclude_caches(self.exclude_caches)
             .one_file_system(self.one_file_system)
+            .exclude_cloud_only(self.exclude_cloud_only)
             .build()
             .map_err(|error| error.to_string())
     }

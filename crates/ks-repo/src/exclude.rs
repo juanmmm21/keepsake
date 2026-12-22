@@ -3,11 +3,12 @@
 //! Patrones con la sintaxis de `.gitignore` sobre la ruta absoluta (`*.tmp` vale en cualquier
 //! carpeta, `/home/alice/tmp` solo ahí, `build/` solo carpetas, `!` vuelve a incluir), carpetas
 //! marcadas con un fichero (`CACHEDIR.TAG` válido o cualquier nombre que se pida) y, aparte, no
-//! cruzar a otro sistema de ficheros. Una ruta elegida a mano nunca se excluye: las reglas solo
+//! cruzar a otro sistema de ficheros, y lo que en macOS solo está en la nube (iCloud Drive con
+//! «optimizar almacenamiento»). Una ruta elegida a mano nunca se excluye: las reglas solo
 //! miran lo que hay dentro.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +27,7 @@ pub struct Exclusions {
     caches: bool,
     markers: Vec<OsString>,
     one_file_system: bool,
+    cloud_only: bool,
 }
 
 impl Default for Exclusions {
@@ -35,6 +37,7 @@ impl Default for Exclusions {
             caches: false,
             markers: Vec::new(),
             one_file_system: false,
+            cloud_only: false,
         }
     }
 }
@@ -55,6 +58,13 @@ impl Exclusions {
         self.one_file_system && device != reference
     }
 
+    /// Si esta entrada se deja fuera por estar solo en la nube. Leerla haría que macOS la
+    /// descargase, y desde un proceso sin sesión (launchd) falla con `EDEADLK`: sin esta opción
+    /// acaba como un fichero que no se pudo leer.
+    pub fn leaves_out_cloud_only(&self, metadata: &Metadata) -> bool {
+        self.cloud_only && is_dataless(metadata)
+    }
+
     /// El fichero que marca esta carpeta para no copiar su contenido, si lo hay. La carpeta se
     /// guarda igualmente, con solo ese fichero, para que al restaurar se vea por qué está vacía.
     pub fn marker_in(&self, dir: &Path) -> Option<PathBuf> {
@@ -69,6 +79,23 @@ impl Exclusions {
             .map(|name| dir.join(name))
             .find(|marker| fs::symlink_metadata(marker).is_ok())
     }
+}
+
+/// `SF_DATALESS` de `<sys/stat.h>`: el contenido no está en el disco, solo en el proveedor de
+/// ficheros (iCloud Drive, OneDrive...).
+#[cfg(target_os = "macos")]
+const SF_DATALESS: u32 = 0x4000_0000;
+
+#[cfg(target_os = "macos")]
+fn is_dataless(metadata: &Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    metadata.st_flags() & SF_DATALESS != 0
+}
+
+/// Fuera de macOS no hay ficheros que estén solo en la nube.
+#[cfg(not(target_os = "macos"))]
+fn is_dataless(_metadata: &Metadata) -> bool {
+    false
 }
 
 /// Una etiqueta de caché solo vale si empieza por la firma: así un fichero con ese nombre por
@@ -98,6 +125,7 @@ pub struct ExclusionsBuilder {
     caches: bool,
     markers: Vec<OsString>,
     one_file_system: bool,
+    cloud_only: bool,
 }
 
 impl Default for ExclusionsBuilder {
@@ -108,6 +136,7 @@ impl Default for ExclusionsBuilder {
             caches: false,
             markers: Vec::new(),
             one_file_system: false,
+            cloud_only: false,
         }
     }
 }
@@ -163,6 +192,12 @@ impl ExclusionsBuilder {
         self
     }
 
+    /// Deja fuera lo que en macOS solo está en la nube; en otros sistemas no cambia nada.
+    pub fn exclude_cloud_only(&mut self, yes: bool) -> &mut Self {
+        self.cloud_only = yes;
+        self
+    }
+
     pub fn build(&self) -> RepoResult<Exclusions> {
         let patterns = self
             .patterns
@@ -176,6 +211,7 @@ impl ExclusionsBuilder {
             caches: self.caches,
             markers: self.markers.clone(),
             one_file_system: self.one_file_system,
+            cloud_only: self.cloud_only,
         })
     }
 }
@@ -183,6 +219,25 @@ impl ExclusionsBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_on_disk_are_never_cloud_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        fs::write(&file, b"hola").unwrap();
+        let rules = Exclusions::builder()
+            .exclude_cloud_only(true)
+            .build()
+            .unwrap();
+        for path in [file.as_path(), dir.path()] {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            assert!(
+                !rules.leaves_out_cloud_only(&metadata),
+                "{}",
+                path.display()
+            );
+        }
+    }
 
     fn rules(patterns: &[&str]) -> Exclusions {
         let mut builder = Exclusions::builder();
