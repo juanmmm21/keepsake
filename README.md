@@ -165,7 +165,9 @@ keepsake backup ~/ \
 
 Patterns use `.gitignore` syntax against the absolute path. `--exclude-caches` honours
 `CACHEDIR.TAG`; an excluded folder is kept empty with its marker inside, so a restore shows why it
-is empty. A path given on the command line is never excluded. `backup --json` prints a one-line
+is empty. On macOS, `--exclude-cloud-only` leaves out files that live only in iCloud Drive (with
+"Optimize Mac Storage") or another file provider, instead of downloading them or reporting them as
+unreadable. A path given on the command line is never excluded. `backup --json` prints a one-line
 summary for scripts.
 
 ### Seeing what changed
