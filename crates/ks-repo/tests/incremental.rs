@@ -295,3 +295,57 @@ fn without_a_cache_everything_is_read_every_time() {
     assert!(repo.cache().is_none());
     assert!(!setup.cache.exists());
 }
+
+fn cached_packs(cache_dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(cache_dir.join("packs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect()
+}
+
+#[test]
+fn parent_trees_come_from_the_local_copy_of_their_packs() {
+    let setup = Setup::new();
+    let mut repo = setup.open();
+    setup.backup(&mut repo);
+    let cache_dir = repo.cache().unwrap().dir().to_path_buf();
+    // La primera copia no tiene padre: no ha leído ningún árbol.
+    assert!(cached_packs(&cache_dir).is_empty());
+
+    let second = setup.backup(&mut repo);
+    assert!(second.parent.is_some());
+    let packs = cached_packs(&cache_dir);
+    assert!(!packs.is_empty());
+    // Solo paquetes de árboles: los datos (200 KB en `big`) nunca se bajan para comparar.
+    let cached_bytes: u64 = packs.iter().map(|p| fs::metadata(p).unwrap().len()).sum();
+    assert!(cached_bytes < 20_000, "{cached_bytes} bytes cached");
+    for pack in &packs {
+        let id = pack.file_name().unwrap().to_str().unwrap().parse().unwrap();
+        assert_eq!(
+            fs::read(pack).unwrap(),
+            setup.backend.get(&ObjectRef::Pack(id), None).unwrap()
+        );
+    }
+
+    // Una copia local dañada no cambia nada: se descarta y se lee del almacén.
+    for pack in &packs {
+        let mut bytes = fs::read(pack).unwrap();
+        for byte in &mut bytes {
+            *byte ^= 0xff;
+        }
+        fs::write(pack, bytes).unwrap();
+    }
+    let third = setup.backup(&mut repo);
+    assert_eq!(third.file_changes.unchanged, second.file_changes.unchanged);
+    assert!(third.notes.is_empty(), "{:?}", third.notes);
+    assert_eq!(third.file_changes.new + third.file_changes.changed, 0);
+    assert_eq!(setup.restored(&repo, "big"), generated(200_000, 1));
+    drop(repo);
+
+    // Lo que ya no nombra ningún índice sale de la caché al abrir.
+    for index in setup.backend.list(ObjectKind::Index).unwrap() {
+        setup.backend.delete(&index).unwrap();
+    }
+    let _repo = setup.open();
+    assert!(cached_packs(&cache_dir).is_empty());
+}
