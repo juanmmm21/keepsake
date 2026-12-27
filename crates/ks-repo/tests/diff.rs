@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use ks_core::{ChunkerParams, KdfParams, ObjectId, Passphrase, Timestamp};
+use ks_core::{ChunkerParams, KdfParams, NodeKind, ObjectId, Passphrase, Timestamp};
 use ks_repo::{
     BackupOptions, DiffChange, DiffReport, Exclusions, LockKind, LockPolicy, MemoryBackend,
     RepoError, Repository, backup, diff,
@@ -104,6 +104,24 @@ impl Setup {
             .collect()
     }
 
+    /// El árbol de la carpeta copiada dentro del árbol raíz `root`. El raíz guarda también la
+    /// fecha de las carpetas del camino (`/tmp`), que otro proceso puede cambiar en cualquier
+    /// momento; este solo depende de lo que hay en la carpeta.
+    fn source_tree(&self, root: &ObjectId) -> ObjectId {
+        self.source
+            .components()
+            .skip(1)
+            .fold(*root, |tree, component| {
+                let tree = self.repo.load_tree(&tree).unwrap();
+                let name = component.as_os_str().as_bytes();
+                let node = tree.nodes().iter().find(|node| node.name == name).unwrap();
+                match node.kind {
+                    NodeKind::Dir { subtree } => subtree,
+                    _ => panic!("{component:?} is not a folder"),
+                }
+            })
+    }
+
     /// Carpetas en el camino desde la raíz hasta la carpeta copiada, ella incluida.
     fn depth(&self) -> u64 {
         self.source.components().count() as u64 - 1
@@ -133,6 +151,7 @@ fn the_same_tree_has_no_changes_and_opens_nothing() {
     fs::write(setup.path("a"), b"same").unwrap();
     let first = setup.backup();
     let second = setup.backup();
+    let (first, second) = (setup.source_tree(&first), setup.source_tree(&second));
     assert_eq!(first, second);
     let report = diff(&setup.repo, &first, &second, None).unwrap();
     assert!(report.is_empty(), "{report:?}");
