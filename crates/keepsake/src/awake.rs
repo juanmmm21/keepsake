@@ -55,16 +55,15 @@ mod tests {
     use super::*;
 
     /// Lo que macOS dice que impide dormir por culpa de ese `caffeinate`.
-    fn assertions_of(pid: u32) -> String {
+    fn assertions_of(pid: u32) -> std::io::Result<String> {
         let output = Command::new("/usr/bin/pmset")
             .args(["-g", "assertions"])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout)
+            .output()?;
+        Ok(String::from_utf8_lossy(&output.stdout)
             .lines()
             .filter(|line| line.contains(&format!("pid {pid}(caffeinate)")))
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n"))
     }
 
     #[test]
@@ -73,7 +72,7 @@ mod tests {
         let pid = awake.caffeinate.id();
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let held = assertions_of(pid);
+            let held = assertions_of(pid).unwrap();
             if held.contains("PreventUserIdleSystemSleep") && held.contains("PreventSystemSleep") {
                 break;
             }
@@ -81,7 +80,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         drop(awake);
-        while !assertions_of(pid).is_empty() {
+        while !assertions_of(pid).unwrap().is_empty() {
             assert!(Instant::now() < deadline, "still held after dropping it");
             std::thread::sleep(Duration::from_millis(50));
         }
