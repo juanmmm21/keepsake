@@ -8,11 +8,12 @@
 use std::fs;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ks_core::{ChunkerParams, KdfParams, Passphrase, Timestamp};
+use ks_core::{ChunkerParams, KdfParams, NodeKind, Passphrase, Timestamp};
 use ks_repo::{
     Backend, BackendError, BackendResult, BackupOptions, BackupSummary, Exclusions, MemoryBackend,
     ObjectKind, ObjectRef, RepoError, Repository, backup, restore,
@@ -87,8 +88,20 @@ fn source_dir() -> (tempfile::TempDir, PathBuf) {
     (dir, source)
 }
 
-fn tree_of(repo: &Repository) -> ks_core::ObjectId {
-    repo.find_snapshot("latest").unwrap().1.tree
+/// El árbol de la carpeta copiada en esa instantánea. El raíz no vale para comparar: guarda
+/// también la fecha de las carpetas del camino (`/tmp`), que otro proceso puede cambiar.
+fn source_tree(repo: &Repository, summary: &BackupSummary, source: &Path) -> ks_core::ObjectId {
+    let snapshot = summary.snapshot.unwrap().to_hex();
+    let root = repo.find_snapshot(&snapshot).unwrap().1.tree;
+    source.components().skip(1).fold(root, |tree, component| {
+        let tree = repo.load_tree(&tree).unwrap();
+        let name = component.as_os_str().as_bytes();
+        let node = tree.nodes().iter().find(|node| node.name == name).unwrap();
+        match node.kind {
+            NodeKind::Dir { subtree } => subtree,
+            _ => panic!("{component:?} is not a folder"),
+        }
+    })
 }
 
 #[test]
@@ -99,15 +112,21 @@ fn the_tree_does_not_depend_on_the_thread_count() {
 
     let mut repo = Repository::open(Box::new(backend.clone()), &passphrase()).unwrap();
     let parallel = run(&mut repo, &source, 8);
-    let parallel_tree = tree_of(&repo);
+    let parallel_tree = source_tree(&repo, &parallel, &source);
     // Si dos hilos hubieran guardado el mismo trozo, habría más trozos escritos que en el índice.
     assert_eq!(parallel.written.new_blobs, repo.index().len() as u64);
     assert_eq!(parallel.files, 12 * 25 + 2);
 
     let mut reopened = Repository::open(Box::new(backend), &passphrase()).unwrap();
     let serial = run(&mut reopened, &source, 1);
-    assert_eq!(tree_of(&reopened), parallel_tree);
-    assert_eq!(serial.written.new_blobs, 0);
+    assert_eq!(source_tree(&reopened, &serial, &source), parallel_tree);
+    // Nada nuevo de la carpeta copiada; como mucho, los árboles del camino hasta ella.
+    let above = source.components().count() as u64 - 1;
+    assert!(
+        serial.written.new_blobs <= above,
+        "{} new blobs",
+        serial.written.new_blobs
+    );
     assert_eq!(serial.bytes_read, parallel.bytes_read);
 }
 
