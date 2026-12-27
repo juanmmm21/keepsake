@@ -422,25 +422,38 @@ fn round_trip(env: &Env) -> BTreeMap<Vec<u8>, Entry> {
 
 #[test]
 fn an_edited_file_only_uploads_what_changed() {
+    // Los cortes salen de una semilla al azar por repositorio, así que lo que se vuelve a subir
+    // cambia en cada ejecución. Lo que vale para cualquier semilla: un corte solo depende de lo
+    // que tiene detrás y ningún trozo pasa de 8 MiB, así que todo lo que quede a más de eso por
+    // delante del cambio se reutiliza. Que tras el cambio los cortes vuelvan a coincidir lo
+    // prueba ks-core con semilla fija (`an_insertion_only_changes_nearby_chunks`).
+    const MIB: usize = 1024 * 1024;
+    const MAX_CHUNK: usize = 8 * MIB;
+    const LEN: usize = 24 * MIB;
+    const EDIT_AT: usize = 20 * MIB;
+    const REUSED: usize = EDIT_AT - MAX_CHUNK;
+    // Cabeceras, índice, árboles e instantánea de la segunda copia: unos pocos KiB.
+    const OVERHEAD: usize = 64 * 1024;
+
     let env = Env::new();
     let src = env.root.join("src");
     fs::create_dir(&src).unwrap();
-    let mut content = generated(8 * 1024 * 1024, 5);
+    let mut content = generated(LEN, 5);
     fs::write(src.join("large.bin"), &content).unwrap();
     env.ok(&[os("init")]);
     env.ok(&[os("backup"), src.as_os_str()]);
     let size_before = dir_size(Path::new(&env.repo));
 
     content.splice(
-        4_000_000..4_000_000,
+        EDIT_AT..EDIT_AT,
         b"a few new bytes in the middle".iter().copied(),
     );
     fs::write(src.join("large.bin"), &content).unwrap();
     env.ok(&[os("backup"), src.as_os_str()]);
     let growth = dir_size(Path::new(&env.repo)) - size_before;
     assert!(
-        growth < 4 * 1024 * 1024,
-        "an 8 MiB file grew the repository by {growth} bytes"
+        growth <= (LEN - REUSED + OVERHEAD) as u64,
+        "a small edit in a {LEN} byte file grew the repository by {growth} bytes"
     );
 
     let target = env.root.join("restore");
