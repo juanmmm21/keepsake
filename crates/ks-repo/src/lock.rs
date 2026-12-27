@@ -67,6 +67,10 @@ impl Default for LockPolicy {
     }
 }
 
+/// Pasadas de `unlock --all` antes de rendirse. Un dueño renueva cada varios minutos: con dos o
+/// tres sobra, y si hacen falta más es que alguien está cogiendo bloqueos nuevos.
+const UNLOCK_PASSES: usize = 10;
+
 /// Un bloqueo leído del almacén, tal como lo ve este proceso.
 enum Assessed {
     Live(Lock),
@@ -157,24 +161,39 @@ fn read_locks(
     key: &MasterKey,
 ) -> RepoResult<Vec<(ObjectId, Result<Lock, String>)>> {
     let mut locks = Vec::new();
-    for object in backend.list(ObjectKind::Lock)? {
-        let Some(id) = object.id() else { continue };
-        let bytes = match backend.get(&object, None) {
-            Ok(bytes) => bytes,
-            Err(BackendError::NotFound { .. }) => continue,
-            Err(error) => return Err(error.into()),
-        };
-        locks.push((
-            id,
-            Lock::open(key, &id, &bytes).map_err(|error| error.to_string()),
-        ));
+    for id in list_locks(backend)? {
+        if let Some(read) = read_lock(backend, key, &id)? {
+            locks.push((id, read));
+        }
     }
     Ok(locks)
 }
 
-fn delete_lock(backend: &dyn Backend, id: &ObjectId) -> RepoResult<()> {
+fn list_locks(backend: &dyn Backend) -> RepoResult<Vec<ObjectId>> {
+    let listed = backend.list(ObjectKind::Lock)?;
+    Ok(listed.iter().filter_map(ObjectRef::id).collect())
+}
+
+/// Un bloqueo del almacén, o nada si ya no está.
+fn read_lock(
+    backend: &dyn Backend,
+    key: &MasterKey,
+    id: &ObjectId,
+) -> RepoResult<Option<Result<Lock, String>>> {
+    match backend.get(&ObjectRef::Lock(*id), None) {
+        Ok(bytes) => Ok(Some(
+            Lock::open(key, id, &bytes).map_err(|error| error.to_string()),
+        )),
+        Err(BackendError::NotFound { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Borra un bloqueo. `false` si ya no estaba: lo quitó otro, o su dueño al soltarlo o renovarlo.
+fn delete_lock(backend: &dyn Backend, id: &ObjectId) -> RepoResult<bool> {
     match backend.delete(&ObjectRef::Lock(*id)) {
-        Ok(()) | Err(BackendError::NotFound { .. }) => Ok(()),
+        Ok(()) => Ok(true),
+        Err(BackendError::NotFound { .. }) => Ok(false),
         Err(error) => Err(error.into()),
     }
 }
@@ -387,16 +406,35 @@ impl Repository {
         if !all {
             return remove_stale(&*backend, self.key(), &policy, hostname);
         }
-        let now = now();
+        // Una sola pasada no basta: si el dueño renueva entre listar y borrar, el listado ya no
+        // está y queda el nuevo, que nadie ha visto. Solo un listado vacío dice que no queda
+        // ninguno; por eso se mira el listado y no lo que se pudo leer o borrar de él.
         let mut removed = Vec::new();
-        for (id, read) in read_locks(&*backend, self.key())? {
-            delete_lock(&*backend, &id)?;
-            removed.push(match read {
-                Ok(lock) => describe(&id, &lock, now),
-                Err(error) => format!("unreadable lock {}: {error}", &id.to_hex()[..8]),
-            });
+        for _ in 0..UNLOCK_PASSES {
+            let listed = list_locks(&*backend)?;
+            if listed.is_empty() {
+                return Ok(removed);
+            }
+            let now = now();
+            for id in listed {
+                let Some(read) = read_lock(&*backend, self.key(), &id)? else {
+                    continue;
+                };
+                if delete_lock(&*backend, &id)? {
+                    removed.push(match read {
+                        Ok(lock) => describe(&id, &lock, now),
+                        Err(error) => format!("unreadable lock {}: {error}", &id.to_hex()[..8]),
+                    });
+                }
+            }
         }
-        Ok(removed)
+        if list_locks(&*backend)?.is_empty() {
+            return Ok(removed);
+        }
+        Err(RepoError::LocksKeepComing {
+            passes: UNLOCK_PASSES,
+            removed: removed.len(),
+        })
     }
 }
 
@@ -411,8 +449,9 @@ fn remove_stale(
     let mut removed = Vec::new();
     for (id, read) in read_locks(backend, key)? {
         let Ok(lock) = read else { continue };
-        if let Assessed::Stale { lock, reason } = assess(lock, now, policy, hostname) {
-            delete_lock(backend, &id)?;
+        if let Assessed::Stale { lock, reason } = assess(lock, now, policy, hostname)
+            && delete_lock(backend, &id)?
+        {
             removed.push(format!(
                 "removed abandoned {} ({reason})",
                 describe(&id, &lock, now)
@@ -558,7 +597,7 @@ impl Drop for RepoLock {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use ks_core::{ChunkerParams, KdfParams, Passphrase};
 
@@ -794,6 +833,122 @@ pub(crate) mod tests {
         // Al soltarlo no queda nada: tampoco el bloqueo nuevo que escribió al renovar.
         lock.release().unwrap();
         assert!(lock_ids(&*backend).is_empty());
+    }
+
+    /// En qué momento de `unlock` se cuela la renovación del dueño.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Renewal {
+        BeforeRead,
+        BeforeDelete,
+    }
+
+    /// Un almacén en el que el dueño del bloqueo lo renueva justo antes de que otro lea o borre
+    /// un bloqueo, las veces que se le diga: el cruce de `unlock` con `refresh`, sin azar.
+    struct RenewingOwner {
+        inner: MemoryBackend,
+        moment: Renewal,
+        owner: Mutex<Option<(MasterKey, Arc<State>)>>,
+        renewals: AtomicUsize,
+    }
+
+    impl RenewingOwner {
+        fn new(moment: Renewal) -> Arc<Self> {
+            Arc::new(Self {
+                inner: MemoryBackend::new(),
+                moment,
+                owner: Mutex::new(None),
+                renewals: AtomicUsize::new(0),
+            })
+        }
+
+        fn arm(&self, repo: &Repository, lock: &RepoLock, renewals: usize) {
+            *self.owner.lock().unwrap() = Some((repo.key().clone(), lock.state.clone()));
+            self.renewals.store(renewals, Ordering::SeqCst);
+        }
+
+        fn reached(&self, moment: Renewal, object: &ObjectRef) {
+            if moment != self.moment || object.kind() != ObjectKind::Lock {
+                return;
+            }
+            let owner = self.owner.lock().unwrap();
+            let Some((key, state)) = &*owner else { return };
+            let left = self.renewals.load(Ordering::SeqCst);
+            if left > 0 {
+                self.renewals.store(left - 1, Ordering::SeqCst);
+                assert!(refresh(&self.inner, key, state).unwrap());
+            }
+        }
+    }
+
+    impl Backend for RenewingOwner {
+        fn location(&self) -> String {
+            self.inner.location()
+        }
+        fn list(&self, kind: ObjectKind) -> BackendResult<Vec<ObjectRef>> {
+            self.inner.list(kind)
+        }
+        fn size(&self, object: &ObjectRef) -> BackendResult<u64> {
+            self.inner.size(object)
+        }
+        fn get(
+            &self,
+            object: &ObjectRef,
+            range: Option<std::ops::Range<u64>>,
+        ) -> BackendResult<Vec<u8>> {
+            self.reached(Renewal::BeforeRead, object);
+            self.inner.get(object, range)
+        }
+        fn put(&self, object: &ObjectRef, bytes: &[u8]) -> BackendResult<()> {
+            self.inner.put(object, bytes)
+        }
+        fn delete(&self, object: &ObjectRef) -> BackendResult<()> {
+            self.reached(Renewal::BeforeDelete, object);
+            self.inner.delete(object)
+        }
+    }
+
+    #[test]
+    fn unlock_all_also_removes_a_lock_renewed_meanwhile() {
+        for moment in [Renewal::BeforeRead, Renewal::BeforeDelete] {
+            let backend = RenewingOwner::new(moment);
+            let repo = repository(backend.clone());
+            // Con la política por defecto el hilo no renueva durante la prueba: solo el almacén.
+            let lock = repo.lock(LockKind::Shared, HOST).unwrap();
+            let listed_first = lock.id();
+            backend.arm(&repo, &lock, 1);
+
+            let removed = repo.unlock(HOST, true).unwrap();
+            let renewed = lock.id();
+            assert_ne!(renewed, listed_first);
+            assert!(lock_ids(&*backend).is_empty(), "the renewed lock survived");
+            // Solo cuenta el que se quitó de verdad, no el que ya había borrado su dueño.
+            assert_eq!(removed.len(), 1, "{removed:?}");
+            assert!(removed[0].contains(&renewed.to_hex()[..8]), "{removed:?}");
+
+            // Y el dueño se entera en su siguiente renovación.
+            assert!(!refresh(&backend.inner, repo.key(), &lock.state).unwrap());
+            assert!(matches!(lock.check(), Err(RepoError::LockLost { .. })));
+            lock.release().unwrap();
+            assert!(lock_ids(&*backend).is_empty());
+        }
+    }
+
+    #[test]
+    fn unlock_all_says_so_when_locks_keep_coming_back() {
+        let backend = RenewingOwner::new(Renewal::BeforeDelete);
+        let repo = repository(backend.clone());
+        let lock = repo.lock(LockKind::Shared, HOST).unwrap();
+        backend.arm(&repo, &lock, usize::MAX);
+        let error = repo.unlock(HOST, true).err().unwrap();
+        assert!(
+            matches!(error, RepoError::LocksKeepComing { .. }),
+            "{error}"
+        );
+        // Lo que dice es verdad: el bloqueo sigue ahí y su dueño lo conserva.
+        assert_eq!(lock_ids(&*backend), vec![ObjectRef::Lock(lock.id())]);
+        lock.check().unwrap();
+        backend.renewals.store(0, Ordering::SeqCst);
+        lock.release().unwrap();
     }
 
     /// Un almacén que deja de aceptar bloqueos nuevos cuando se le pide.

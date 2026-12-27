@@ -111,6 +111,13 @@ pub enum RepoError {
     #[error("lost the repository lock ({reason}), stopping so that nothing is written without it")]
     LockLost { reason: String },
 
+    /// `unlock --all` quita bloqueos y siguen saliendo otros: hay alguien usando el repositorio.
+    #[error(
+        "locks keep coming back: after {passes} passes ({removed} removed) there are still some, \
+         so something is using the repository; stop it and try again"
+    )]
+    LocksKeepComing { passes: usize, removed: usize },
+
     /// Quitar instantáneas o datos solo se hace con el repositorio para uno solo.
     #[error("{action} needs an exclusive lock on the repository")]
     NeedsExclusiveLock { action: &'static str },
