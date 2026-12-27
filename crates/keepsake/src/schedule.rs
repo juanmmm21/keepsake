@@ -592,6 +592,15 @@ pub fn systemd_units(
     Ok(files)
 }
 
+/// La orden de un agente de launchd. macOS despierta un momento para lanzar lo que tocaba y se
+/// vuelve a dormir aunque la tarea siga: las que tardan piden que no lo haga.
+fn launchd_args(invocation: &Invocation, job: Job, step: &[&str]) -> Vec<String> {
+    match job {
+        Job::Backup | Job::Maintenance => invocation.args(&[&["--keep-awake"], step].concat()),
+        Job::Watch => invocation.args(step),
+    }
+}
+
 /// Un agente por tarea. launchd lanza al despertar lo que tocó con el equipo dormido, pero no lo
 /// que tocó con él apagado.
 pub fn launchd_agents(
@@ -607,13 +616,12 @@ pub fn launchd_agents(
         // launchd lanza un solo programa: con varios pasos, `/bin/sh -c` los encadena con `&&`
         // para que paren en el primero que falla, igual que en systemd.
         let program: Vec<String> = match steps.as_slice() {
-            [step] => invocation.args(step),
+            [step] => launchd_args(invocation, job, step),
             steps => {
                 let line = steps
                     .iter()
                     .map(|step| {
-                        invocation
-                            .args(step)
+                        launchd_args(invocation, job, step)
                             .iter()
                             .map(|arg| shell_quote(arg))
                             .collect::<Vec<_>>()
@@ -1185,6 +1193,7 @@ mod tests {
                 .contains("<key>RunAtLoad</key>\n\t<true/>")
         );
         assert!(agents[1].contents.contains("<string>last-backup</string>"));
+        assert!(!agents[1].contents.contains("--keep-awake"));
         assert!(!agents[0].contents.contains("RunAtLoad"));
     }
 
@@ -1242,6 +1251,7 @@ mod tests {
              \t\t<string>/home/alice/.config/keepsake/config.toml</string>\n\
              \t\t<string>--profile</string>\n\
              \t\t<string>home</string>\n\
+             \t\t<string>--keep-awake</string>\n\
              \t\t<string>backup</string>\n"
         ));
         assert!(backup.contains(
@@ -1251,8 +1261,9 @@ mod tests {
         let maintenance = &files[1].contents;
         assert!(maintenance.contains("<string>/bin/sh</string>"));
         assert!(maintenance.contains(
-            "--profile home forget --apply &amp;&amp; /usr/local/bin/keepsake --config \
-             /home/alice/.config/keepsake/config.toml --profile home prune &amp;&amp;"
+            "--profile home --keep-awake forget --apply &amp;&amp; /usr/local/bin/keepsake \
+             --config /home/alice/.config/keepsake/config.toml --profile home --keep-awake \
+             prune &amp;&amp;"
         ));
         assert!(maintenance.contains("<key>Day</key>\n\t\t\t<integer>1</integer>"));
     }

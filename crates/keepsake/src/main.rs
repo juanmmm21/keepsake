@@ -1,3 +1,4 @@
+mod awake;
 mod config;
 mod format;
 mod key;
@@ -133,6 +134,11 @@ struct Cli {
     /// Takes precedence over --cache-dir and KEEPSAKE_CACHE_DIR.
     #[arg(long, global = true)]
     no_cache: bool,
+
+    /// Keep macOS from sleeping until this command ends. On battery with the lid closed macOS
+    /// sleeps anyway. Does nothing on other systems.
+    #[arg(long, global = true)]
+    keep_awake: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -1073,6 +1079,8 @@ fn main() -> ExitCode {
     let watched = watched_command(&cli.command);
     let watch = cli.watch.clone();
     let root = state_root(&cli);
+    // Vive hasta el final de `main`: el aviso de un fallo también sale con el equipo despierto.
+    let _awake = cli.keep_awake.then(awake::Awake::start).flatten();
     let outcome = run(cli);
     if let Err(message) = &outcome {
         eprintln!("keepsake: {message}");

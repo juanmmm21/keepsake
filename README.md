@@ -280,7 +280,11 @@ Persistent=true
 
 Schedules accept `hourly [:MM]`, `daily [HH:MM]`, `weekly [DAY] [HH:MM]` and
 `monthly [1-28] [HH:MM]`, in local time. A run missed while the machine was asleep happens when it
-wakes up (and, with systemd, also after it was switched off).
+wakes up (and, with systemd, also after it was switched off). On macOS, scheduled backups and
+maintenance run with `--keep-awake`, so the Mac does not go back to sleep halfway through. macOS
+only honours that fully on AC power: on battery with the lid closed it sleeps anyway, and a run that
+stays asleep for more than 20 minutes stops with `lost the repository lock` instead of carrying on
+without its lock. Schedule the maintenance for a time when the Mac is usually open or plugged in.
 
 The `notify` command runs when a profiled `backup`, `forget`, `prune` or `check` fails, when a
 backup completes with unreadable files, and (with `stale-after`) when no good backup has been made
