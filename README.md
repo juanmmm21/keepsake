@@ -199,7 +199,9 @@ already identical are not rewritten.
 ![check, drill and a filtered dry-run restore on the same repository](docs/screenshots/verify.png)
 
 - `keepsake check` opens every index, snapshot and tree and checks that every pack they need is
-  there with the right size. `--read-data` also downloads and decrypts the packs;
+  there with the right size. Everything is read from the store, never from the local cache, and
+  each pack of trees is downloaded once, so a check costs a few requests per pack and not one per
+  folder. `--read-data` also downloads and decrypts every pack;
   `--read-data=10%` checks a random tenth each time, so regular runs end up covering everything.
   This answers *is the repository healthy?*
 - `keepsake drill` restores a random sample of the latest snapshot's files (`--sample 20` or

@@ -283,8 +283,8 @@ enum Command {
         max_unused: Option<u8>,
     },
     /// Check that every snapshot can be restored: indexes, snapshots and trees open, every
-    /// pack they name is there with the right size, and every blob in use is indexed. Packs are
-    /// not downloaded unless --read-data is given. Exits with 1 if anything is damaged.
+    /// pack they name is there with the right size, and every blob in use is indexed. Packs of
+    /// file data are not downloaded unless --read-data is given. Exits with 1 if anything is damaged.
     Check {
         /// Also download packs, verify their hash and header and decrypt every blob in them. With
         /// a percentage (--read-data=10), only a random sample of that share of the packs, at
