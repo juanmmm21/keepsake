@@ -27,6 +27,7 @@ pub mod s3;
 mod sample;
 pub mod sftp;
 pub mod throttle;
+mod tree_packs;
 pub mod walk;
 
 pub use archiver::{BackupOptions, BackupSummary, Changes, backup};

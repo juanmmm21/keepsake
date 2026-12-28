@@ -2,7 +2,7 @@
 //! en el almacén y cuadra, sin cambiar nada.
 //!
 //! La estructura se comprueba sin bajar datos: se abren todos los índices, instantáneas, árboles
-//! y borrados pendientes, se mira que cada paquete que nombra un índice existe y que su tamaño es
+//! (cada paquete de árboles se baja entero, una sola vez) y borrados pendientes, se mira que cada paquete que nombra un índice existe y que su tamaño es
 //! el que dicen el índice y su cola, y que cada trozo que usa una instantánea está en un índice.
 //! Con [`ReadData`] se bajan además los paquetes (todos o una muestra al azar), se comprueba su
 //! hash y su cabecera contra el índice y se descifra cada trozo.
@@ -15,14 +15,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use ks_core::{
-    BlobType, Index, IndexFile, NodeKind, ObjectId, PackEntry, Snapshot, Tree, decode_blob, pack,
+    BlobType, Index, IndexFile, NodeKind, ObjectId, PackEntry, Snapshot, decode_blob, pack,
 };
 
 use crate::backend::BackendError;
 use crate::error::{RepoError, RepoResult};
 use crate::layout::{ObjectKind, ObjectRef};
 use crate::lock::LockMonitor;
-use crate::repository::{Repository, read_blob};
+use crate::repository::Repository;
+use crate::tree_packs::TreePacks;
 
 /// Qué paquetes bajar y descifrar, además de la estructura.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -207,6 +208,16 @@ impl CheckReport {
     pub fn is_damaged(&self) -> bool {
         self.errors().next().is_some()
     }
+
+    /// Apunta un paquete dañado una sola vez, aunque lo vean varias partes de la revisión.
+    fn damaged_pack(&mut self, pack: ObjectId, error: String) {
+        let known = self.findings.iter().any(
+            |finding| matches!(finding, Finding::DamagedPack { pack: seen, .. } if *seen == pack),
+        );
+        if !known {
+            self.findings.push(Finding::DamagedPack { pack, error });
+        }
+    }
 }
 
 /// Lo que dicen los índices de cada paquete: sus trozos y el primer índice que lo nombra.
@@ -272,7 +283,7 @@ impl Repository {
             }
         }
 
-        self.check_snapshot_trees(&snapshots, &index, &mut report);
+        self.check_snapshot_trees(&snapshots, &index, &check_lock, &mut report)?;
 
         let present: Vec<ObjectId> = packs
             .keys()
@@ -416,8 +427,10 @@ impl Repository {
         &self,
         snapshots: &[(ObjectId, Snapshot)],
         index: &Index,
+        check_lock: &dyn Fn() -> RepoResult<()>,
         report: &mut CheckReport,
-    ) {
+    ) -> RepoResult<()> {
+        let mut tree_packs = TreePacks::new(self.backend(), self.key(), index);
         let mut seen_trees = HashSet::new();
         let mut seen_data = HashSet::new();
         for (snapshot_id, snapshot) in snapshots {
@@ -435,9 +448,7 @@ impl Repository {
                     });
                     continue;
                 }
-                let tree = read_blob(self.backend(), self.key(), index, BlobType::Tree, &tree_id)
-                    .and_then(|bytes| Ok(Tree::from_bytes(&tree_id, &bytes)?));
-                let tree = match tree {
+                let tree = match tree_packs.read(&tree_id, check_lock)? {
                     Ok(tree) => tree,
                     Err(error) => {
                         report.findings.push(Finding::UnreadableTree {
@@ -471,6 +482,10 @@ impl Repository {
                 }
             }
         }
+        for (pack, error) in tree_packs.into_damaged() {
+            report.damaged_pack(pack, error);
+        }
+        Ok(())
     }
 
     /// Baja un paquete entero: hash, cabecera contra el índice y cada trozo descifrado.
@@ -496,10 +511,7 @@ impl Repository {
         let mut header = match pack::read_header(self.key(), pack, &bytes) {
             Ok(header) => header,
             Err(error) => {
-                report.findings.push(Finding::DamagedPack {
-                    pack: *pack,
-                    error: error.to_string(),
-                });
+                report.damaged_pack(*pack, error.to_string());
                 return Ok(());
             }
         };

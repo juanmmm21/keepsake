@@ -4,7 +4,10 @@
 // Fichero de pruebas: las funciones auxiliares fuera de `#[test]` también pueden abortar.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ks_core::{
@@ -12,8 +15,8 @@ use ks_core::{
     Tree,
 };
 use ks_repo::{
-    Backend, CheckOptions, CheckReport, Finding, LockKind, LockPolicy, MemoryBackend, ObjectKind,
-    ObjectRef, PruneOptions, ReadData, RepoError, Repository,
+    Backend, BackendError, BackendResult, CheckOptions, CheckReport, Finding, LockKind, LockPolicy,
+    MemoryBackend, ObjectKind, ObjectRef, PruneOptions, ReadData, RepoError, Repository,
 };
 
 const FAST: KdfParams = KdfParams {
@@ -271,11 +274,250 @@ fn a_damaged_tree_names_the_tree_and_its_snapshot() {
     backend
         .tamper(&ObjectRef::Pack(pack), |bytes| bytes[30] ^= 1)
         .unwrap();
-    let report = check(&backend, ReadData::Skip);
+    // El paquete se baja entero, así que también se ve que sus bytes no dan su hash; con
+    // `read_data` lo ven dos partes de la revisión y sale una vez.
+    for read_data in [ReadData::Skip, ReadData::All] {
+        assert!(matches!(
+            errors(&check(&backend, read_data))[..],
+            [
+                Finding::UnreadableTree { id, snapshot, .. },
+                Finding::DamagedPack { pack: damaged, .. },
+            ] if id == first.tree && snapshot == first.snapshot && damaged == pack
+        ));
+    }
+}
+
+/// Apunta cada `get` y puede fallar con los paquetes, como un almacén que deja de contestar.
+struct CountingBackend {
+    inner: Arc<MemoryBackend>,
+    gets: Mutex<Vec<(ObjectRef, Option<Range<u64>>)>>,
+    packs_unavailable: AtomicBool,
+}
+
+impl CountingBackend {
+    fn new(inner: &Arc<MemoryBackend>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: inner.clone(),
+            gets: Mutex::default(),
+            packs_unavailable: AtomicBool::new(false),
+        })
+    }
+
+    /// Cuántas veces se pidió cada paquete entero, y cuántas peticiones de paquetes hubo.
+    fn pack_gets(&self) -> (HashMap<ObjectId, usize>, usize) {
+        let mut whole = HashMap::new();
+        let mut total = 0;
+        for (object, range) in self.gets.lock().unwrap().iter() {
+            let ObjectRef::Pack(pack) = object else {
+                continue;
+            };
+            total += 1;
+            if range.is_none() {
+                *whole.entry(*pack).or_default() += 1;
+            }
+        }
+        (whole, total)
+    }
+}
+
+impl Backend for CountingBackend {
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+    fn list(&self, kind: ObjectKind) -> BackendResult<Vec<ObjectRef>> {
+        self.inner.list(kind)
+    }
+    fn size(&self, object: &ObjectRef) -> BackendResult<u64> {
+        self.inner.size(object)
+    }
+    fn get(&self, object: &ObjectRef, range: Option<Range<u64>>) -> BackendResult<Vec<u8>> {
+        self.gets.lock().unwrap().push((*object, range.clone()));
+        if range.is_none()
+            && object.kind() == ObjectKind::Pack
+            && self.packs_unavailable.load(Ordering::Relaxed)
+        {
+            return Err(BackendError::Unavailable {
+                location: self.location(),
+                source: std::io::Error::other("network down"),
+            });
+        }
+        self.inner.get(object, range)
+    }
+    fn put(&self, object: &ObjectRef, bytes: &[u8]) -> BackendResult<()> {
+        self.inner.put(object, bytes)
+    }
+    fn delete(&self, object: &ObjectRef) -> BackendResult<()> {
+        self.inner.delete(object)
+    }
+}
+
+/// Dos copias de 60 carpetas; la segunda cambia la mitad, así que su árbol raíz apunta a
+/// carpetas de los dos paquetes de árboles, salteadas.
+struct ManyTrees {
+    backend: Arc<MemoryBackend>,
+    /// Por copia, su instantánea, las carpetas que guardó y su raíz.
+    saved: Vec<(ObjectId, Vec<ObjectId>, ObjectId)>,
+}
+
+fn many_trees() -> ManyTrees {
+    let backend = Arc::new(MemoryBackend::new());
+    let mut repo =
+        Repository::init(Box::new(backend.clone()), &passphrase(), FAST, SMALL, 1).unwrap();
+    let mut saved = Vec::new();
+    let mut folders: Vec<ObjectId> = Vec::new();
+    for round in 0..2u64 {
+        let mut written = Vec::new();
+        for n in (0..60usize).filter(|n| round == 0 || n % 2 == 0) {
+            let bytes = content(1 + n as u64 + 1000 * round, 1500);
+            let data = repo.save_blob(BlobType::Data, &bytes).unwrap();
+            let tree = Tree::new(vec![file("f", vec![data], bytes.len() as u64)]).unwrap();
+            let id = repo
+                .save_blob(BlobType::Tree, &tree.to_bytes().unwrap())
+                .unwrap();
+            written.push(id);
+            if round == 0 {
+                folders.push(id);
+            } else {
+                folders[n] = id;
+            }
+        }
+        let nodes = folders
+            .iter()
+            .enumerate()
+            .map(|(n, id)| Node {
+                kind: NodeKind::Dir { subtree: *id },
+                ..file(&format!("d{n:02}"), Vec::new(), 0)
+            })
+            .collect();
+        let root = repo
+            .save_blob(
+                BlobType::Tree,
+                &Tree::new(nodes).unwrap().to_bytes().unwrap(),
+            )
+            .unwrap();
+        let snapshot = Snapshot::new(
+            Timestamp {
+                sec: round as i64,
+                nsec: 0,
+            },
+            "host".into(),
+            vec![b"/data".to_vec()],
+            vec![],
+            root,
+        );
+        saved.push((repo.save_snapshot(&snapshot).unwrap(), written, root));
+    }
+    ManyTrees { backend, saved }
+}
+
+#[test]
+fn each_tree_pack_is_downloaded_whole_and_only_once() {
+    let many = many_trees();
+    let counting = CountingBackend::new(&many.backend);
+    let repo = Repository::open_unindexed(Box::new(counting.clone()), &passphrase()).unwrap();
+    let report = repo.check(None, &CheckOptions::default()).unwrap();
+    assert_eq!(report.findings, []);
+    assert_eq!((report.trees, report.data_blobs), (92, 90));
+
+    let (whole, total) = counting.pack_gets();
+    let expected: HashMap<ObjectId, usize> = many
+        .saved
+        .iter()
+        .map(|(_, _, root)| (pack_of(&many.backend, BlobType::Tree, root), 1))
+        .collect();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(whole, expected);
+    // Lo demás es la cola de cada paquete: las peticiones no crecen con el número de árboles.
+    assert_eq!(total as u64, report.packs + 2);
+}
+
+#[test]
+fn a_damaged_or_truncated_tree_pack_only_loses_the_trees_it_hits() {
+    let many = many_trees();
+    let (snapshot, folders, _) = &many.saved[0];
+    let repo = Repository::open(Box::new(many.backend.clone()), &passphrase()).unwrap();
+    let hit = repo.index().get(BlobType::Tree, &folders[7]).unwrap();
+    let (pack, range) = (hit.pack, hit.range());
+    let object = ObjectRef::Pack(pack);
+    let whole = many.backend.get(&object, None).unwrap();
+
+    many.backend
+        .tamper(&object, |bytes| bytes[range.start as usize + 30] ^= 1)
+        .unwrap();
+    let report = check(&many.backend, ReadData::Skip);
     assert!(matches!(
         errors(&report)[..],
-        [Finding::UnreadableTree { id, snapshot, .. }]
-            if id == first.tree && snapshot == first.snapshot
+        [
+            Finding::UnreadableTree { id, snapshot: used_by, .. },
+            Finding::DamagedPack { pack: damaged, .. },
+        ] if id == folders[7] && used_by == *snapshot && damaged == pack
+    ));
+    assert_eq!(report.trees, 92);
+
+    // Cortado a mitad de ese árbol: él y los de detrás no se leen, los de delante sí.
+    many.backend
+        .tamper(&object, |bytes| {
+            bytes.clone_from(&whole);
+            bytes.truncate(range.end as usize - 1);
+        })
+        .unwrap();
+    let report = check(&many.backend, ReadData::Skip);
+    let lost: Vec<ObjectId> = report
+        .errors()
+        .filter_map(|finding| match finding {
+            Finding::UnreadableTree { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    // La raíz de la primera copia va al final del paquete y también cae, así que solo se llega a
+    // las carpetas impares, que son las que comparte la segunda.
+    for (n, id) in folders.iter().enumerate().skip(1).step_by(2) {
+        assert_eq!(lost.contains(id), n >= 7, "folder {n}");
+    }
+    let packs = report
+        .errors()
+        .filter(|finding| matches!(finding, Finding::DamagedPack { .. }));
+    assert_eq!(packs.count(), 1);
+}
+
+#[test]
+fn a_missing_tree_pack_is_asked_for_once_and_names_every_tree_it_held() {
+    let many = many_trees();
+    let (_, folders, root) = &many.saved[1];
+    let pack = pack_of(&many.backend, BlobType::Tree, &folders[0]);
+    // Una instantánea más que apunta directamente a una carpeta de ese paquete.
+    let mut repo = Repository::open(Box::new(many.backend.clone()), &passphrase()).unwrap();
+    let extra = Snapshot::new(
+        Timestamp { sec: 9, nsec: 0 },
+        "host".into(),
+        vec![b"/data".to_vec()],
+        vec![],
+        folders[0],
+    );
+    repo.save_snapshot(&extra).unwrap();
+    many.backend.delete(&ObjectRef::Pack(pack)).unwrap();
+
+    let counting = CountingBackend::new(&many.backend);
+    let repo = Repository::open_unindexed(Box::new(counting.clone()), &passphrase()).unwrap();
+    let report = repo.check(None, &CheckOptions::default()).unwrap();
+    let found = errors(&report);
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert!(matches!(found[0], Finding::MissingPack { pack: missing, .. } if missing == pack));
+    for (finding, wanted) in found[1..].iter().zip([root, &folders[0]]) {
+        assert!(matches!(finding, Finding::UnreadableTree { id, .. } if id == wanted));
+    }
+    assert_eq!(counting.pack_gets().0[&pack], 1);
+}
+
+#[test]
+fn a_store_that_stops_answering_stops_the_check_instead_of_looking_like_damage() {
+    let many = many_trees();
+    let counting = CountingBackend::new(&many.backend);
+    let repo = Repository::open_unindexed(Box::new(counting.clone()), &passphrase()).unwrap();
+    counting.packs_unavailable.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        repo.check(None, &CheckOptions::default()),
+        Err(RepoError::Backend(BackendError::Unavailable { .. }))
     ));
 }
 
